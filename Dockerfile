@@ -4,11 +4,11 @@ ENV APP_HOME=/root/maniflow
 WORKDIR $APP_HOME
 
 # Install Vulkan and other system dependencies
-RUN apt-get update && \
+RUN rm -f /etc/apt/sources.list.d/*lunarg* /etc/apt/sources.list.d/*vulkan* \
+           /etc/apt/sources.list.d/github-cli* && \
+    apt-get update && \
     apt-get install -y \
     libvulkan1 \
-    mesa-vulkan-drivers \
-    vulkan-tools \
     git-lfs \
     ninja-build \
     wget \
