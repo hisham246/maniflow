@@ -14,6 +14,8 @@ Every episode is resampled onto a uniform time grid at --fps and written as
         desired_pose  float32 (N, 7)        desired EE pose:  xyz + quat (x, y, z, w)
         joint_pos     float32 (N, 7)        right arm joint positions
         timestamp     float64 (N,)          seconds since the episode start
+        point_cloud   float32 (N, P, 6)     only with --point-cloud: fused wrist + scene cloud in
+                                            torso_lift_link, xyz (m) + rgb [0, 1] (scripts/tiago_pointcloud.py)
       meta/
         episode_ends  int64   (E,)
 
@@ -24,10 +26,15 @@ Poses are in the frame the recorder used (session_meta.json: root_link,
 normally torso_lift_link). rot6d is the first two rows of the rotation
 matrix, the pytorch3d `matrix_to_rotation_6d` convention.
 
-Requires: rosbags, zarr (v2 format), numcodecs, opencv-python, numpy.
+Requires: rosbags, zarr (v2 format), numcodecs, opencv-python, numpy (+ pyyaml for point clouds).
+
+Point clouds need the aligned depth topics in the bag and a camera calibration
+(scripts/calibrate_cameras.py). Check the crop box on one episode with --preview-ply first.
 
 Example:
     python scripts/tiago_bag_to_zarr.py data/tiago_pro data/tiago_pro.zarr --fps 10
+    python scripts/tiago_bag_to_zarr.py data/tiago_pro data/tiago_pro_pc.zarr --fps 10 \\
+        --point-cloud calib/cameras.yaml --crop 0.45 -0.45 -0.35 1.25 0.55 0.2 --preview-ply calib/preview
 """
 
 import argparse
@@ -49,6 +56,9 @@ TOPIC_EE = '/recording/ee_pose'
 TOPIC_DESIRED = '/cartesian_impedance_controller_right/desired_pose'
 TOPIC_SCENE = '/scene/color/image_raw/compressed'
 TOPIC_WRIST = '/wrist/color/image_rect_raw/compressed'
+TOPIC_SCENE_DEPTH = '/scene/aligned_depth_to_color/image_raw/compressedDepth'
+TOPIC_WRIST_DEPTH = '/wrist/aligned_depth_to_color/image_raw/compressedDepth'
+BYTES_TOPICS = (TOPIC_SCENE, TOPIC_WRIST, TOPIC_SCENE_DEPTH, TOPIC_WRIST_DEPTH)
 
 RIGHT_ARM_JOINTS = [f'arm_right_{i}_joint' for i in range(1, 8)]
 
@@ -137,9 +147,11 @@ def load_episodes(bag_dir, reader, typestore, labels):
     return sorted(episodes, key=lambda e: e['start_ns'])
 
 
-def read_streams(reader, typestore, t_min, t_max):
-    """Read the low-rate streams fully, and image JPEG bytes only inside [t_min, t_max]."""
+def read_streams(reader, typestore, t_min, t_max, depth=False):
+    """Read the streams inside [t_min, t_max]; images (and depth) are kept as compressed bytes."""
     topics = [TOPIC_JOINTS, TOPIC_EE, TOPIC_DESIRED, TOPIC_SCENE, TOPIC_WRIST]
+    if depth:
+        topics += [TOPIC_SCENE_DEPTH, TOPIC_WRIST_DEPTH]
     conns = [c for c in reader.connections if c.topic in topics]
     missing = set(topics) - {c.topic for c in conns}
     if missing:
@@ -171,12 +183,54 @@ def read_streams(reader, typestore, t_min, t_max):
     for k, (t, v) in s.items():
         t = np.asarray(t, dtype=np.int64)
         order = np.argsort(t, kind='stable')
-        out[k] = (t[order], [v[i] for i in order] if k in (TOPIC_SCENE, TOPIC_WRIST)
+        out[k] = (t[order], [v[i] for i in order] if k in BYTES_TOPICS
                   else np.asarray(v, dtype=np.float64)[order])
     return out
 
 
-def convert_episode(ep, streams, fps, out_hw, crop):
+def decode_rgb(jpeg_bytes):
+    return cv2.cvtColor(cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+
+
+def episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview=None):
+    """One fused cloud per grid time. color/depth: name -> (times_ns, compressed bytes).
+
+    Each camera uses the depth frame nearest the grid time and the colour frame nearest
+    that depth frame; the wrist camera pose uses the EE pose at the wrist depth stamp.
+    """
+    from tiago_pointcloud import decode_compressed_depth, write_ply
+    builder.table = None  # refit the table plane on this episode's first frame
+    clouds, worst_ms = [], 0.0
+    for k, t in enumerate(grid):
+        frames = {}
+        for name in ('wrist', 'scene'):
+            td, dd = depth[name]
+            i = int(nearest_index(td, np.array([t]))[0])
+            tc, cc_ = color[name]
+            j = int(nearest_index(tc, np.array([td[i]]))[0])
+            worst_ms = max(worst_ms, abs(td[i] - t) / 1e6)
+            frames[name] = (decode_compressed_depth(dd[i]), decode_rgb(cc_[j]), td[i])
+        ee_w = interp_pose(t_ee.astype(np.float64), ee, np.array([float(frames['wrist'][2])]))[0]
+        T_ee = np.eye(4)
+        T_ee[:3, :3] = quat_to_matrix(ee_w[3:])
+        T_ee[:3, 3] = ee_w[:3]
+        pc, (dxyz, drgb) = builder.build(wrist=frames['wrist'][:2], scene=frames['scene'][:2],
+                                         T_torso_ee=T_ee, seed=k, return_dense=True)
+        clouds.append(pc)
+        if preview is not None and k == 0:
+            write_ply(f'{preview}_dense.ply', dxyz, drgb)
+            write_ply(f'{preview}_sampled.ply', pc[:, :3], pc[:, 3:])
+    return np.stack(clouds), worst_ms
+
+
+def quat_to_matrix(q):
+    """quaternion (x, y, z, w) -> 3x3 rotation matrix."""
+    r6 = quat_to_rot6d(np.asarray(q)[None])[0]
+    r0, r1 = r6[:3], r6[3:]
+    return np.stack([r0, r1, np.cross(r0, r1)])
+
+
+def convert_episode(ep, streams, fps, out_hw, crop, builder=None, preview=None):
     t0, t1 = ep['start_ns'], ep['end_ns']
     grid = np.arange(t0, t1, int(round(1e9 / fps)), dtype=np.int64)
 
@@ -211,7 +265,18 @@ def convert_episode(ep, streams, fps, out_hw, crop):
     head = np.stack([prepare_image(scene[i], out_hw, crop) for i in i_sc])
     wrist_imgs = np.stack([prepare_image(wrist[i], out_hw, crop) for i in i_wr])
 
+    extra = {}
+    if builder is not None:
+        color = {'scene': (t_sc, scene), 'wrist': (t_wr, wrist)}
+        depth = {'scene': window(TOPIC_SCENE_DEPTH), 'wrist': window(TOPIC_WRIST_DEPTH)}
+        for name, (t, _) in depth.items():
+            if len(t) < 2:
+                raise RuntimeError(f"episode {ep['episode']}: too few {name} depth samples")
+        extra['point_cloud'], depth_dt_ms = episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview)
+        img_dt_ms = max(img_dt_ms, depth_dt_ms)
+
     return dict(
+        **extra,
         head_camera=head,
         wrist_camera=wrist_imgs,
         state=np.concatenate([ee_g[:, :3], quat_to_rot6d(ee_g[:, 3:])], -1).astype(np.float32),
@@ -235,6 +300,20 @@ def main():
     ap.add_argument('--labels', nargs='*', default=['success'],
                     help="episode labels to keep (default: success); pass with no values to keep all")
     ap.add_argument('--overwrite', action='store_true')
+    ap.add_argument('--max-episodes', type=int, help='convert only the first N episodes (quick checks)')
+    pc = ap.add_argument_group('point clouds')
+    pc.add_argument('--point-cloud', type=Path, metavar='CAMERAS_YAML',
+                    help='write data/point_cloud using this calibration (calib/cameras.yaml)')
+    pc.add_argument('--num-points', type=int, default=1024)
+    pc.add_argument('--crop', type=float, nargs=6, default=[0.45, -0.45, -0.35, 1.25, 0.55, 0.20],
+                    metavar=('XMIN', 'YMIN', 'ZMIN', 'XMAX', 'YMAX', 'ZMAX'),
+                    help='workspace box in torso_lift_link, metres (default: %(default)s)')
+    pc.add_argument('--voxel-mm', type=float, default=5.0, help='voxel size before sampling (0: off)')
+    pc.add_argument('--table-margin-mm', type=float, default=10.0,
+                    help='drop points within this height above the fitted table plane (negative: keep the table)')
+    pc.add_argument('--pc-cameras', nargs='+', choices=['wrist', 'scene'], default=['wrist', 'scene'])
+    pc.add_argument('--preview-ply', type=Path, metavar='DIR',
+                    help="write each episode's first cloud (dense and sampled) as .ply here")
     args = ap.parse_args()
 
     if args.out.exists():
@@ -244,22 +323,39 @@ def main():
 
     typestore = get_typestore(Stores.ROS2_HUMBLE)
     out_hw = (args.height, args.width)
+    builder = None
+    if args.point_cloud:
+        from tiago_pointcloud import PointCloudBuilder
+        builder = PointCloudBuilder(args.point_cloud, num_points=args.num_points, crop=args.crop,
+                                    voxel=args.voxel_mm / 1000,
+                                    table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
+                                    cameras=args.pc_cameras)
+        if args.preview_ply:
+            args.preview_ply.mkdir(parents=True, exist_ok=True)
     with Reader(args.bag_dir) as reader:
         episodes = load_episodes(args.bag_dir, reader, typestore, args.labels)
+        if args.max_episodes:
+            episodes = episodes[:args.max_episodes]
         if not episodes:
             raise SystemExit('no episodes found')
         print(f'{len(episodes)} episodes; reading streams...')
         pad = 1_000_000_000
-        streams = read_streams(reader, typestore,
-                               min(e['start_ns'] for e in episodes) - pad,
-                               max(e['end_ns'] for e in episodes) + pad)
+        try:
+            streams = read_streams(reader, typestore,
+                                   min(e['start_ns'] for e in episodes) - pad,
+                                   max(e['end_ns'] for e in episodes) + pad, depth=builder is not None)
+        except RuntimeError as e:
+            if builder is not None and 'depth' in str(e):
+                raise SystemExit(f'{e}\npoint clouds need the aligned depth topics; record them in the teleop bags')
+            raise
 
     root = zarr.group(str(args.out))
     data_g, meta_g = root.create_group('data'), root.create_group('meta')
     compressor = Blosc(cname='zstd', clevel=3, shuffle=Blosc.SHUFFLE)
     arrays, ends, total = {}, [], 0
     for ep in episodes:
-        d, img_dt_ms = convert_episode(ep, streams, args.fps, out_hw, not args.no_crop)
+        preview = (args.preview_ply / f"episode_{ep['episode']:03d}") if builder and args.preview_ply else None
+        d, img_dt_ms = convert_episode(ep, streams, args.fps, out_hw, not args.no_crop, builder, preview)
         n = len(d['action'])
         for k, v in d.items():
             if k not in arrays:
@@ -281,6 +377,8 @@ def main():
         state='measured EE pose (/recording/ee_pose): xyz + rot6d (first two rows of R)',
         action=f'desired EE pose ({TOPIC_DESIRED}): xyz + rot6d (first two rows of R)',
     ))
+    if builder is not None:
+        root.attrs['point_cloud'] = dict(builder.config(), calibration=str(args.point_cloud.resolve()))
     print(f'wrote {args.out}: {total} steps, {len(ends)} episodes')
 
 

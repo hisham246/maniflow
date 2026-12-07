@@ -15,9 +15,11 @@ Recording the calibration bag
    Do not move the mobile base or the torso lift either: T_torso_scene is
    expressed in torso_lift_link and is only valid at this torso height.
 2. Record:
-     ros2 bag record -o calib_bag /recording/ee_pose \
+     ros2 bag record -s sqlite3 -o calib_bag /joint_states /tf /tf_static \
          /wrist/color/image_rect_raw/compressed /wrist/color/camera_info \
          /scene/color/image_raw/compressed /scene/color/camera_info
+   The EE pose (arm_right_7_link in torso_lift_link) is taken from
+   /recording/ee_pose if the bag has it, otherwise computed from /tf + /tf_static.
 3. Move the arm through 15-25 poses where the wrist camera sees the board
    from 0.15-0.4 m, and HOLD each pose still for about 2 s. Tilt and rotate
    the wrist about different axes (>30 deg between poses); avoid poses that
@@ -39,12 +41,15 @@ import cv2
 import numpy as np
 import yaml
 from rosbags.rosbag2 import Reader
-from rosbags.typesys import Stores, get_typestore
+from rosbags.typesys import Stores, get_types_from_msg, get_typestore
+from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
 from tiago_bag_to_zarr import TOPIC_EE, interp_pose, pose_to_vec, stamp_ns
 
 EE_FRAME = 'arm_right_7_link'
+TOPIC_DYN = '/dynamic_joint_states'
+ARM_JOINTS = range(1, 8)  # arm_right_{i}_link is driven by arm_right_{i}_actuator
 ROOT_FRAME = 'torso_lift_link'
 CAMERAS = {
     'wrist': dict(image='/wrist/color/image_rect_raw/compressed', info='/wrist/color/camera_info',
@@ -124,23 +129,129 @@ def detect_board_pose(bgr, board, K, D, min_corners):
 
 # ---------------------------------------------------------------- bag
 
-def read_bag(bag_dir):
+def joint_axis(E, q, name):
+    """Unit joint axis in the child frame, signed so that rotation = +axis * q."""
+    i0, i1 = int(np.argmin(q)), int(np.argmax(q))
+    dq = q[i1] - q[i0]
+    if abs(dq) < np.radians(5):
+        return None
+    rv = Rotation.from_matrix(E[i0, :3, :3].T @ E[i1, :3, :3]).as_rotvec()
+    axis = rv / dq
+    if abs(np.linalg.norm(axis) - 1) > 0.05:
+        raise SystemExit(f'{name}: TF rotation does not match the joint position ({np.linalg.norm(axis):.2f})')
+    return axis / np.linalg.norm(axis)
+
+
+def ee_from_tf(edges, root, ee_frame, rate_hz=100.0, deflection=None):
+    """EE pose (xyz + quat xyzw) in root, sampled at rate_hz from /tf + /tf_static.
+
+    edges: child -> (parent, times_ns or None for static, xyz (N, 3), quat (N, 4)).
+    deflection: optional child -> (times_ns, motor position, link-side minus motor position);
+      each such joint transform is corrected by a rotation about its axis, so the chain
+      follows the link-side (absolute) encoders instead of the motor positions TF uses.
+    """
+    chain, frame = [], ee_frame
+    while frame != root:
+        if frame not in edges:
+            raise SystemExit(f'TF: no path from {root} to {ee_frame} (stuck at {frame})')
+        chain.append(frame)
+        frame = edges[frame][0]
+    chain.reverse()  # root -> ... -> ee
+    dynamic = [edges[f][1] for f in chain if edges[f][1] is not None]
+    if not dynamic:
+        raise SystemExit(f'TF: {root} -> {ee_frame} is static; the arm never moved?')
+    t0, t1 = max(t[0] for t in dynamic), min(t[-1] for t in dynamic)
+    grid = np.arange(t0, t1, int(1e9 / rate_hz), dtype=np.int64)
+    T = np.tile(np.eye(4), (len(grid), 1, 1))
+    for f in chain:
+        _, t, xyz, quat = edges[f]
+        if t is None:
+            E = np.broadcast_to(make_T(Rotation.from_quat(quat[0]).as_matrix(), xyz[0]), T.shape)
+        else:
+            p = interp_pose(t.astype(np.float64), np.hstack([xyz, quat]), grid.astype(np.float64))
+            E = np.zeros_like(T)
+            E[:, :3, :3] = Rotation.from_quat(p[:, 3:]).as_matrix()
+            E[:, :3, 3] = p[:, :3]
+            E[:, 3, 3] = 1
+        if deflection and f in deflection:
+            td, qm, dq = deflection[f]
+            qm_g = np.interp(grid, td, qm)
+            axis = joint_axis(E, qm_g, f)
+            if axis is None:
+                print(f'  {f}: joint barely moved; constant deflection left to the hand-eye fit')
+            else:
+                E = E @ np.stack([make_T(R, np.zeros(3)) for R in
+                                  Rotation.from_rotvec(np.outer(np.interp(grid, td, dq), axis)).as_matrix()])
+        T = T @ E
+    pose = np.hstack([T[:, :3, 3], Rotation.from_matrix(T[:, :3, :3]).as_quat()])
+    src = 'TF + link-side encoders' if deflection else 'TF'
+    print(f'EE pose from {src}: {" -> ".join([root] + chain)} ({len(grid)} samples at {rate_hz:g} Hz)')
+    return grid, pose
+
+
+def add_control_msgs(typestore):
+    """control_msgs/DynamicJointState is not in the built-in store and bags may lack its definition."""
+    types = get_types_from_msg('string[] interface_names\nfloat64[] values\n', 'control_msgs/msg/InterfaceValue')
+    types.update(get_types_from_msg('std_msgs/Header header\nstring[] joint_names\n'
+                                    'control_msgs/InterfaceValue[] interface_values\n',
+                                    'control_msgs/msg/DynamicJointState'))
+    typestore.register(types)
+
+
+def read_bag(bag_dir, joints='tf', need_cameras=True):
+    """joints: 'tf' (EE pose from /recording/ee_pose or /tf) or 'absolute' (from /tf corrected
+    with the link-side encoders in /dynamic_joint_states)."""
     typestore = get_typestore(Stores.ROS2_HUMBLE)
-    topics = [TOPIC_EE] + [t for c in CAMERAS.values() for t in (c['image'], c['info'])]
+    add_control_msgs(typestore)
+    topics = ([TOPIC_EE, '/tf', '/tf_static', TOPIC_DYN]
+              + [t for c in CAMERAS.values() for t in (c['image'], c['info'])])
+    dyn = {j: ([], [], []) for j in ARM_JOINTS}  # joint -> (t, motor position, absolute position)
     ee_t, ee = [], []
+    tf = {}  # child -> (parent, static, [t], [xyz], [quat])
     images = {name: ([], []) for name in CAMERAS}
     infos = {}
     with Reader(bag_dir) as reader:
         conns = [c for c in reader.connections if c.topic in topics]
         present = {c.topic for c in conns}
-        for need in [TOPIC_EE, CAMERAS['wrist']['image'], CAMERAS['wrist']['info']]:
+        for need in [CAMERAS['wrist']['image'], CAMERAS['wrist']['info']] if need_cameras else []:
             if need not in present:
                 raise SystemExit(f'bag lacks {need}')
+        use_tf = TOPIC_EE not in present or joints == 'absolute'
+        if use_tf and '/tf' not in present:
+            raise SystemExit(f'bag has neither {TOPIC_EE} nor /tf: no EE pose to calibrate against')
+        if joints == 'absolute' and TOPIC_DYN not in present:
+            raise SystemExit(f'--joints absolute needs {TOPIC_DYN} in the bag')
+        if not use_tf:
+            conns = [c for c in conns if c.topic not in ('/tf', '/tf_static')]
+        if joints != 'absolute':
+            conns = [c for c in conns if c.topic != TOPIC_DYN]
         for c, _, raw in reader.messages(connections=conns):
             m = typestore.deserialize_cdr(raw, c.msgtype)
             if c.topic == TOPIC_EE:
                 ee_t.append(stamp_ns(m.header))
                 ee.append(pose_to_vec(m.pose))
+                continue
+            if c.topic == TOPIC_DYN:
+                names = list(m.joint_names)
+                for j in ARM_JOINTS:
+                    name = f'arm_right_{j}_actuator'
+                    if name in names:
+                        iv = m.interface_values[names.index(name)]
+                        d = dict(zip(iv.interface_names, iv.values))
+                        if np.isfinite(d.get('absolute_position', np.nan)):
+                            dyn[j][0].append(stamp_ns(m.header))
+                            dyn[j][1].append(d['position'])
+                            dyn[j][2].append(d['absolute_position'])
+                continue
+            if c.topic in ('/tf', '/tf_static'):
+                for tr in m.transforms:
+                    child = tr.child_frame_id.lstrip('/')
+                    e = tf.setdefault(child, (tr.header.frame_id.lstrip('/'), c.topic == '/tf_static',
+                                              [], [], []))
+                    q, v = tr.transform.rotation, tr.transform.translation
+                    e[2].append(stamp_ns(tr.header))
+                    e[3].append([v.x, v.y, v.z])
+                    e[4].append([q.x, q.y, q.z, q.w])
                 continue
             for name, cam in CAMERAS.items():
                 if c.topic == cam['image']:
@@ -151,6 +262,27 @@ def read_bag(bag_dir):
                                        D=np.asarray(m.d, np.float64), width=int(m.width),
                                        height=int(m.height), model=m.distortion_model,
                                        frame_id=m.header.frame_id)
+    if use_tf:
+        edges = {}
+        for child, (parent, static, t, xyz, quat) in tf.items():
+            t, xyz, quat = np.asarray(t, np.int64), np.asarray(xyz), np.asarray(quat)
+            if static:
+                edges[child] = (parent, None, xyz[-1:], quat[-1:])
+            else:
+                t, idx = np.unique(t, return_index=True)  # sorted, duplicate stamps dropped
+                edges[child] = (parent, t, xyz[idx], quat[idx])
+        deflection = None
+        if joints == 'absolute':
+            deflection = {}
+            for j, (t, qm, qa) in dyn.items():
+                if not t:
+                    raise SystemExit(f'{TOPIC_DYN}: no absolute_position for arm_right_{j}_actuator')
+                t, idx = np.unique(np.asarray(t, np.int64), return_index=True)
+                qm, qa = np.asarray(qm)[idx], np.asarray(qa)[idx]
+                deflection[f'arm_right_{j}_link'] = (t, qm, qa - qm)
+                print(f'  joint {j}: link-side minus motor position {np.degrees((qa - qm).min()):+.2f} '
+                      f'to {np.degrees((qa - qm).max()):+.2f} deg')
+        return (*ee_from_tf(edges, ROOT_FRAME, EE_FRAME, deflection=deflection), images, infos)
     ee_t = np.asarray(ee_t, np.int64)
     order = np.argsort(ee_t, kind='stable')
     return ee_t[order], np.asarray(ee, np.float64)[order], images, infos
@@ -225,6 +357,54 @@ def solve_hand_eye(T_root_ee, T_cam_board):
     return best, results
 
 
+def fit_intrinsics(segments, frames, board, info, min_corners, per_segment=3):
+    """Calibrate K, D from board views taken during the still periods."""
+    detector = cv2.aruco.CharucoDetector(board)
+    objs, imgs = [], []
+    for seg in segments:
+        for i in seg[::max(1, len(seg) // per_segment)][:per_segment]:
+            gray = cv2.imdecode(np.frombuffer(frames[i], np.uint8), cv2.IMREAD_GRAYSCALE)
+            corners, ids, _, _ = detector.detectBoard(gray)
+            if ids is None or len(ids) < max(min_corners, 12):
+                continue
+            o, p = board.matchImagePoints(corners, ids)
+            objs.append(o)
+            imgs.append(p)
+    if len(objs) < 15:
+        return None
+    size = (info['width'], info['height'])
+    rms, K, D, _, _, std_int, _, _ = cv2.calibrateCameraExtended(
+        objs, imgs, size, info['K'].copy(), info['D'][:5].copy() if len(info['D']) >= 5 else np.zeros(5),
+        flags=cv2.CALIB_USE_INTRINSIC_GUESS)
+    return dict(K=K, D=D.ravel(), rms=float(rms), views=len(objs), std=std_int.ravel()[:4])
+
+
+def refine_reprojection(T_root_ee, points, X0, Z0, K, D):
+    """Jointly refine T_ee_cam (X) and T_root_board (Z) by minimising board-corner reprojection.
+
+    points: per sample (object points (N, 3), image points (N, 2)).
+    """
+    def unpack(x):
+        return (make_T(Rotation.from_rotvec(x[:3]).as_matrix(), x[3:6]),
+                make_T(Rotation.from_rotvec(x[6:9]).as_matrix(), x[9:12]))
+
+    def residuals(x):
+        X, Z = unpack(x)
+        out = []
+        for A, (obj, img) in zip(T_root_ee, points):
+            T = inv_T(A @ X) @ Z
+            proj, _ = cv2.projectPoints(obj, cv2.Rodrigues(T[:3, :3])[0], T[:3, 3], K, D)
+            out.append((proj.reshape(-1, 2) - img).ravel())
+        return np.concatenate(out)
+
+    x0 = np.concatenate([Rotation.from_matrix(X0[:3, :3]).as_rotvec(), X0[:3, 3],
+                         Rotation.from_matrix(Z0[:3, :3]).as_rotvec(), Z0[:3, 3]])
+    sol = least_squares(residuals, x0, loss='soft_l1', f_scale=1.0, x_scale='jac')
+    X, Z = unpack(sol.x)
+    r = residuals(sol.x).reshape(-1, 2)
+    return X, Z, float(np.sqrt(np.mean(np.sum(r ** 2, 1))))
+
+
 def rotation_diversity_deg(Ts):
     """Largest rotation angle between any two EE orientations."""
     rots = Rotation.from_matrix(np.stack([T[:3, :3] for T in Ts]))
@@ -246,10 +426,19 @@ def main():
     ap.add_argument('--still-trans-mm', type=float, default=1.0)
     ap.add_argument('--still-rot-deg', type=float, default=0.2)
     ap.add_argument('--debug-dir', type=Path, help='write annotated detections here')
+    ap.add_argument('--use-camera-info-intrinsics', action='store_true',
+                    help='use the wrist camera_info K/D as published instead of fitting them '
+                         'from the board views in the bag')
+    ap.add_argument('--joints', choices=['tf', 'absolute'], default='tf',
+                    help="arm pose from /tf (motor-side joint positions) or corrected with the "
+                         "link-side encoders in /dynamic_joint_states ('absolute'; TIAGo Pro SEA arm)")
+    ap.add_argument('--wrist-intrinsics', type=float, nargs='+', metavar='V',
+                    help='wrist colour intrinsics to use: fx fy cx cy [k1 k2 p1 p2 k3], e.g. the '
+                         'factory values from `rs-enumerate-devices -c` for the recorded profile')
     args = ap.parse_args()
 
     board = make_board(args)
-    ee_t, ee, images, infos = read_bag(args.bag_dir)
+    ee_t, ee, images, infos = read_bag(args.bag_dir, args.joints)
     print(f'{len(ee_t)} EE poses, ' + ', '.join(f'{k}: {len(v[0])} images' for k, v in images.items()))
     for name, info in infos.items():
         if info['model'] not in ('plumb_bob', 'rational_polynomial', '') and np.any(info['D']):
@@ -265,7 +454,37 @@ def main():
     segments = still_segments(w_t, ee_t, ee, args.still_window_s, args.still_trans_mm,
                               args.still_rot_deg, max_gap_s=0.3)
     print(f'{len(segments)} still periods')
-    T_root_ee, T_cam_board, sample_times = [], [], []
+
+    wrist_info_published = dict(infos['wrist'])
+    intr_fit = None
+    intr_source = 'camera_info'
+    if args.wrist_intrinsics:
+        v = args.wrist_intrinsics
+        if len(v) not in (4, 9):
+            raise SystemExit('--wrist-intrinsics takes 4 (fx fy cx cy) or 9 values (+ k1 k2 p1 p2 k3)')
+        K1 = np.array([[v[0], 0, v[2]], [0, v[1], v[3]], [0, 0, 1.0]])
+        D1 = np.asarray(v[4:] if len(v) == 9 else np.zeros(5), np.float64)
+        K0 = infos['wrist']['K']
+        print(f'wrist intrinsics from --wrist-intrinsics: fx {v[0]:.1f} fy {v[1]:.1f} cx {v[2]:.1f} cy {v[3]:.1f} '
+              f'(camera_info: fx {K0[0, 0]:.1f} fy {K0[1, 1]:.1f} cx {K0[0, 2]:.1f} cy {K0[1, 2]:.1f})')
+        infos['wrist'] = dict(infos['wrist'], K=K1, D=D1)
+        intr_source = 'given on the command line'
+    elif not args.use_camera_info_intrinsics:
+        intr_fit = fit_intrinsics(segments, w_frames, board, infos['wrist'], args.min_corners)
+        if intr_fit is None:
+            print('WARNING: too few board views to fit wrist intrinsics; using camera_info')
+        else:
+            K0, K1 = infos['wrist']['K'], intr_fit['K']
+            print(f"wrist intrinsics fitted from {intr_fit['views']} views ({intr_fit['rms']:.3f} px): "
+                  f"fx {K1[0, 0]:.1f} fy {K1[1, 1]:.1f} cx {K1[0, 2]:.1f} cy {K1[1, 2]:.1f}  "
+                  f"(camera_info: fx {K0[0, 0]:.1f} fy {K0[1, 1]:.1f} cx {K0[0, 2]:.1f} cy {K0[1, 2]:.1f})")
+            if abs(K1[0, 0] / K0[0, 0] - 1) > 0.02:
+                print(f'WARNING: camera_info focal length is off by {100 * (K0[0, 0] / K1[0, 0] - 1):+.1f}%; '
+                      'use the fitted intrinsics for point clouds too')
+            infos['wrist'] = dict(infos['wrist'], K=K1, D=intr_fit['D'])
+            intr_source = 'fitted from board views'
+
+    T_root_ee, T_cam_board, sample_times, points = [], [], [], []
     for k, seg in enumerate(segments):
         best = best_detection(seg, w_frames, board, infos['wrist'], args.min_corners,
                               args.max_reproj_px)
@@ -277,6 +496,8 @@ def main():
                                                 np.array([float(w_t[i])]))[0]))
         T_cam_board.append(det[0])
         sample_times.append(int(w_t[i]))
+        obj, img = board.matchImagePoints(*det[3])
+        points.append((obj.reshape(-1, 3), img.reshape(-1, 2)))
         print(f'  still period {k}: {det[2]} corners, {det[1]:.2f} px, '
               f'board at {np.linalg.norm(det[0][:3, 3]):.2f} m')
         if args.debug_dir:
@@ -297,21 +518,34 @@ def main():
         print(f'{mark} {name:<11} {r["score"]:>10.2f}           {r["d_mm"].max():>8.2f}   '
               f'{r["d_deg"].max():>8.2f}    {np.round(r["X"][:3, 3], 4)}')
     res = results[best]
-    T_ee_wrist, T_root_board = res['X'], res['board_mean']
     xs = np.stack([r['X'][:3, 3] for r in results.values()])
     print(f'translation disagreement between methods: '
           f'{np.linalg.norm(xs - xs.mean(0), axis=1).max() * 1000:.1f} mm')
 
+    T_ee_wrist, T_root_board, reproj = refine_reprojection(
+        T_root_ee, points, res['X'], res['board_mean'], infos['wrist']['K'], infos['wrist']['D'])
+    boards = [A @ T_ee_wrist @ B for A, B in zip(T_root_ee, T_cam_board)]
+    d_mm, d_deg = spread(boards, T_root_board)
+    print(f'\nrefined on board-corner reprojection: {reproj:.2f} px; board consistency '
+          f'RMS {np.sqrt(np.mean(d_mm ** 2)):.2f} mm, max {d_mm.max():.2f} mm / {d_deg.max():.2f} deg; '
+          f'T_ee_wrist xyz {np.round(T_ee_wrist[:3, 3], 4)}')
+
     out = dict(
+        joints=args.joints,
         board=dict(squares=[args.squares_x, args.squares_y], square_mm=args.square_mm,
                    marker_mm=args.marker_mm, dictionary=args.dict),
         T_ee_wrist=T_to_dict(T_ee_wrist, EE_FRAME, infos['wrist']['frame_id'] or CAMERAS['wrist']['frame']),
         T_root_board=T_to_dict(T_root_board, ROOT_FRAME, 'charuco_board'),
-        wrist=dict(method=best, samples=len(T_root_ee), rotation_diversity_deg=round(float(div), 1),
-                   board_consistency_mm=[round(float(v), 2) for v in res['d_mm']],
-                   board_consistency_deg=[round(float(v), 3) for v in res['d_deg']],
-                   intrinsics=dict(K=infos['wrist']['K'].tolist(), D=infos['wrist']['D'].tolist(),
-                                   width=infos['wrist']['width'], height=infos['wrist']['height'])),
+        wrist=dict(init_method=best, refined_reprojection_px=round(reproj, 3), samples=len(T_root_ee),
+                   rotation_diversity_deg=round(float(div), 1),
+                   board_consistency_mm=[round(float(v), 2) for v in d_mm],
+                   board_consistency_deg=[round(float(v), 3) for v in d_deg],
+                   intrinsics=dict(source=intr_source,
+                                   K=np.asarray(infos['wrist']['K']).tolist(),
+                                   D=np.asarray(infos['wrist']['D']).tolist(),
+                                   width=infos['wrist']['width'], height=infos['wrist']['height']),
+                   camera_info_intrinsics=dict(K=wrist_info_published['K'].tolist(),
+                                               D=wrist_info_published['D'].tolist())),
     )
 
     # ---- scene: fixed camera, fixed board -> every detection gives T_root_scene
