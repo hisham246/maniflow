@@ -1,0 +1,36 @@
+# Colour-camera intrinsics for the TIAGo Pro cameras, used by scripts/calibrate_cameras.py
+# (--intrinsics calib/intrinsics.yaml). Copied from the factory calibration printed by
+# `rs-enumerate-devices -c` for the stream profile we record (2026-12-07).
+#
+# Why this file exists: realsense-ros publishes the D405's 848x480 colour intrinsics
+# (fx 435.3) on /wrist/color/camera_info while the stream is 640x480, which puts every
+# wrist distance ~9% off. Never take the wrist intrinsics from the bag.
+#
+# If you change a camera's colour profile (resolution), update its entry from
+# `rs-enumerate-devices -c` ("Intrinsic of "Color" / WxH"); the calibration script
+# refuses intrinsics whose width/height differ from the recorded images.
+#
+# D: distortion coefficients k1 k2 p1 p2 k3. RealSense reports them as "Inverse Brown
+# Conrady"; they are small and are used as OpenCV plumb_bob coefficients.
+
+wrist:
+  camera: RealSense D405, serial 419122270252
+  profile: Color 640x480 @ 30 Hz
+  width: 640
+  height: 480
+  fx: 392.819946289062
+  fy: 391.595001220703
+  cx: 319.898956298828
+  cy: 233.280975341797
+  D: [-0.0511591136455536, 0.0544532127678394, 0.000170027720741928, 0.000762049050536007, -0.0179967768490314]
+
+scene:
+  camera: RealSense D435, serial 238722073085
+  profile: Color 848x480 @ 30 Hz
+  width: 848
+  height: 480
+  fx: 605.053833007812
+  fy: 605.14599609375
+  cx: 425.110565185547
+  cy: 251.970520019531
+  D: [0.0, 0.0, 0.0, 0.0, 0.0]

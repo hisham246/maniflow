@@ -26,56 +26,23 @@ Example:
 """
 
 import argparse
-import struct
 from pathlib import Path
 
 import cv2
 import numpy as np
 import yaml
-from rosbags.rosbag2 import Reader
-from rosbags.typesys import Stores, get_typestore
 from scipy.spatial import cKDTree
 
-from calibrate_cameras import (detect_board_pose, inv_T, make_board, mean_T, pose7_to_T,
-                               read_bag, spread, still_segments)
+from calibrate_cameras import (depth_vs_board, detect_board_pose, inv_T, make_board, mean_T, pose7_to_T,
+                               read_bag, read_depth, spread, still_segments)
+from tiago_pointcloud import DEPTH_RANGE_M, backproject, decode_compressed_depth
 from tiago_bag_to_zarr import interp_pose, stamp_ns
-
-DEPTH_TOPICS = {'wrist': '/wrist/aligned_depth_to_color/image_raw/compressedDepth',
-                'scene': '/scene/aligned_depth_to_color/image_raw/compressedDepth'}
-DEPTH_RANGE_M = {'wrist': (0.07, 0.5), 'scene': (0.3, 1.2)}
 
 # pass thresholds
 A_RMS_MM = 5.0
 B_MM, B_DEG = 5.0, 1.0
 C_SCALE_PCT, C_OFFSET_MM = 1.0, {'wrist': 2.0, 'scene': 7.0}
 D_MEDIAN_MM = 3.0
-
-
-def decode_compressed_depth(data):
-    """sensor_msgs/CompressedImage from compressed_depth_image_transport, 16UC1 -> uint16 (H, W)."""
-    data = bytes(data)
-    if data[12:16] == b'\x89PNG':
-        data = data[12:]  # ConfigHeader: int32 format + 2 float32 quantisation params
-    img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
-    if img is None or img.dtype != np.uint16:
-        raise ValueError('not a 16-bit compressedDepth PNG')
-    return img
-
-
-def read_depth(bag_dir):
-    ts = get_typestore(Stores.ROS2_HUMBLE)
-    out = {name: ([], []) for name in DEPTH_TOPICS}
-    with Reader(bag_dir) as reader:
-        conns = [c for c in reader.connections if c.topic in DEPTH_TOPICS.values()]
-        for c, _, raw in reader.messages(connections=conns):
-            m = ts.deserialize_cdr(raw, c.msgtype)
-            name = next(k for k, v in DEPTH_TOPICS.items() if v == c.topic)
-            out[name][0].append(stamp_ns(m.header))
-            out[name][1].append(bytes(m.data))
-    for name, (t, d) in out.items():
-        order = np.argsort(t, kind='stable')
-        out[name] = (np.asarray(t, np.int64)[order], [d[i] for i in order])
-    return out
 
 
 def board_corners_3d(board):
@@ -91,50 +58,6 @@ def board_distance(Ta, Tb, corners):
     d = np.linalg.norm(transform(Ta, corners) - transform(Tb, corners), axis=1).mean() * 1000
     _, deg = spread([Ta], Tb)
     return float(d), float(deg[0])
-
-
-def backproject(depth_m, K, D, mask=None):
-    """Depth image (m) -> camera-frame points for valid pixels (in mask if given)."""
-    v, u = np.nonzero((depth_m > 0) if mask is None else (mask & (depth_m > 0)))
-    z = depth_m[v, u]
-    rays = cv2.undistortPoints(np.stack([u, v], -1).astype(np.float64).reshape(-1, 1, 2), K, D).reshape(-1, 2)
-    return np.column_stack([rays * z[:, None], z]), (v, u)
-
-
-def board_mask(shape, img_pts, shrink=0.85):
-    hull = cv2.convexHull(img_pts.astype(np.float32)).reshape(-1, 2)
-    c = hull.mean(0)
-    hull = c + (hull - c) * shrink  # stay clear of the board edge
-    mask = np.zeros(shape, np.uint8)
-    cv2.fillConvexPoly(mask, np.round(hull).astype(np.int32), 1)
-    return mask.astype(bool)
-
-
-def depth_vs_board(depth_m, K, D, T_cam_board, img_pts):
-    """Measured depth on the board vs depth predicted by the colour PnP pose (ray-plane)."""
-    mask = board_mask(depth_m.shape, img_pts)
-    pts, _ = backproject(depth_m, K, D, mask)
-    if len(pts) < 200:
-        return None
-    n = T_cam_board[:3, 2]                   # board normal in camera frame
-    p0 = T_cam_board[:3, 3]
-    rays = pts / pts[:, 2:3]                 # z = 1 rays
-    z_pred = (n @ p0) / (rays @ n)
-    z_meas = pts[:, 2]
-    on_board = np.abs(z_meas - z_pred) < 0.03   # drop occluders (e.g. gripper fingers) in front of the board
-    if on_board.sum() < 200:
-        return None
-    occluded = 1 - on_board.mean()
-    pts, z_pred, z_meas = pts[on_board], z_pred[on_board], z_meas[on_board]
-    ratio = z_meas / z_pred
-    # plane fit to the measured points: angle against the PnP normal
-    c = pts.mean(0)
-    normal = np.linalg.svd(pts - c, full_matrices=False)[2][2]
-    angle = np.degrees(np.arccos(min(1.0, abs(normal @ n))))
-    return dict(n=len(pts), occluded=float(occluded), dist_m=float(np.median(z_pred)),
-                scale_pct=float((np.median(ratio) - 1) * 100),
-                offset_mm=float(np.median(z_meas - z_pred) * 1000),
-                noise_mm=float(np.std((z_meas - z_pred) * 1000)), angle_deg=float(angle))
 
 
 def nearest(t_src, t):
@@ -191,8 +114,15 @@ def main():
     joints = args.joints or cal.get('joints', 'tf')
     print(f'arm pose from: {joints}')
     ee_t, ee, images, infos = read_bag(args.bag_dir, joints)
-    intr['scene'] = (infos['scene']['K'], infos['scene']['D'])
+    if 'intrinsics' in cal.get('scene', {}):
+        intr['scene'] = (np.array(cal['scene']['intrinsics']['K']), np.array(cal['scene']['intrinsics']['D']))
+    else:
+        intr['scene'] = (infos['scene']['K'], infos['scene']['D'])
     depth = read_depth(args.bag_dir)
+    missing = [name for name, (t, _) in depth.items() if len(t) == 0]
+    if missing:
+        raise SystemExit(f'no aligned depth for {", ".join(missing)} in {args.bag_dir}; record the '
+                         'aligned_depth_to_color topics (see calib/README.md, step 1)')
     print(', '.join(f'{k}: {len(v[0])} colour / {len(depth[k][0])} depth' for k, v in images.items()))
 
     w_t = np.asarray(images['wrist'][0], np.int64)
