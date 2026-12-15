@@ -35,6 +35,8 @@ def backproject(depth_m, K, D, mask=None):
     """Depth image (m) -> camera-frame points for valid pixels (in mask if given)."""
     v, u = np.nonzero((depth_m > 0) if mask is None else (mask & (depth_m > 0)))
     z = depth_m[v, u]
+    if len(z) == 0:  # e.g. the board region is occluded or has no depth
+        return np.zeros((0, 3)), (v, u)
     rays = cv2.undistortPoints(np.stack([u, v], -1).astype(np.float64).reshape(-1, 1, 2), K, D).reshape(-1, 2)
     return np.column_stack([rays * z[:, None], z]), (v, u)
 

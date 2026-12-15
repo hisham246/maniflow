@@ -58,3 +58,8 @@ aloha_maniskill_sim/
 checkpoints/
 
 .vscode/
+
+# camera calibration debug images (scripts/calibrate_cameras.py --debug-dir)
+calib/debug/
+# validation / preview point clouds (scripts/validate_calibration.py --ply, tiago_bag_to_zarr.py --preview-ply)
+calib/**/*.ply

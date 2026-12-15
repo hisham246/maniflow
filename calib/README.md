@@ -70,19 +70,26 @@ Check that the recorder prints `Subscribed to topic ...` for every topic. Then:
 
 The script uses only frames where the arm was still, one per held pose, so moving between poses is fine.
 
+**Several bags.** You can record more than one calibration bag and combine them in step 2: more poses and more varied wrist rotations give a better-constrained result than any single bag (two bags with 20 and 30 poses disagreed by 12 mm on their own; combined, the result fits both).
+Between the bags only the board may move (each bag gets its own board pose); the D435, the wrist mount, the torso and the base must stay as they are.
+
 ## Step 2: run the calibration
 
 ```bash
-python3 scripts/calibrate_cameras.py /home/aist/<calib_bag> calib/cameras.yaml \
+python3 scripts/calibrate_cameras.py /home/aist/<calib_bag> [/home/aist/<calib_bag_2> ...] calib/cameras.yaml \
   --intrinsics calib/intrinsics.yaml --joints tf \
   --square-mm 33.63 --marker-mm 24.94 --debug-dir calib/debug
 ```
+
+List one or more bags, then the output file. The current calibration was made from two bags:
+`calibrate_cameras.py /home/aist/calib_2 /home/aist/calib_3 calib/cameras.yaml ...` (same options as above).
 
 Read the output:
 
 - `N still periods`: should match the number of held poses. `no usable board detection` on a few is fine.
 - `largest rotation between EE poses`: at least about 60 degrees; below 30 degrees prints a warning and the result is poorly constrained.
-- `refined on board-corner reprojection: ... board consistency RMS`: about 4 to 7 mm is normal for this arm.
+- Several candidate results, each with its board consistency: OpenCV `hand-eye (...)` per bag, `refined on 3D board agreement` and `refined on board-corner reprojection` (all bags together). The script keeps the one with the lowest RMS (`-> using ...`). About 4 to 7 mm RMS is normal for this arm.
+- With several bags: the RMS per bag, and how far each bag's scene-camera estimate is from the combined one. A `WARNING: the bags disagree` (more than 10 mm or 1 degree) means something moved between the recordings.
 - `scene: ... spread`: a few mm.
 - `depth scale`: one factor per camera, see step 3.
 - It prints `static_transform_publisher` commands to show both frames in RViz as a sanity check.

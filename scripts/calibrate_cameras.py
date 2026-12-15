@@ -32,9 +32,9 @@ period: one sample per held pose.
 
 Full procedure (recording, depth scale, validation): calib/README.md.
 
-Example:
-    python scripts/calibrate_cameras.py calib_bag calib/cameras.yaml --intrinsics calib/intrinsics.yaml \\
-        --square-mm 33.63 --marker-mm 24.94 --debug-dir calib/debug
+Example (one or more calibration bags, then the output file):
+    python scripts/calibrate_cameras.py calib_bag [calib_bag_2 ...] calib/cameras.yaml \\
+        --intrinsics calib/intrinsics.yaml --square-mm 33.63 --marker-mm 24.94 --debug-dir calib/debug
 """
 
 import argparse
@@ -401,18 +401,17 @@ def depth_vs_board(depth_m, K, D, T_cam_board, img_pts):
 
 # ---------------------------------------------------------------- solving
 
-def estimate_depth_scale(name, frames, depth, info, max_dt_ms=50.0, min_frames=5, max_change=0.05):
-    """Depth correction for one camera: measured board depth vs the colour-based board pose.
+def depth_ratios(name, frames, depth, info, max_dt_ms=50.0):
+    """Measured board depth / depth predicted by the colour board pose, per usable frame.
 
     frames: (image stamp ns, T_cam_board, image points (N, 2)) of board detections.
-    Returns (factor, report); factor is None if it cannot be estimated reliably.
-    The factor multiplies the camera's depth (metres) so it agrees with the colour geometry.
+    Returns a list of (ratio, distance m) within the camera's depth range.
     """
     dt, dd = depth.get(name, ([], []))
+    out = []
     if len(dt) == 0:
-        return None, 'no aligned depth in the bag'
+        return out
     lo, hi = DEPTH_RANGE_M[name]
-    ratios, dists = [], []
     for t, T_cb, img in frames:
         i = int(np.clip(np.searchsorted(dt, t), 1, len(dt) - 1))
         i = i - 1 if t - dt[i - 1] <= dt[i] - t else i
@@ -420,16 +419,24 @@ def estimate_depth_scale(name, frames, depth, info, max_dt_ms=50.0, min_frames=5
             continue
         r = depth_vs_board(decode_compressed_depth(dd[i]).astype(np.float64) / 1000.0,
                            info['K'], info['D'], T_cb, img)
-        if r is None or not lo <= r['dist_m'] <= hi:
-            continue
-        ratios.append(1 + r['scale_pct'] / 100)
-        dists.append(r['dist_m'])
+        if r is not None and lo <= r['dist_m'] <= hi:
+            out.append((1 + r['scale_pct'] / 100, r['dist_m']))
+    return out
+
+
+def depth_scale_from_ratios(name, ratios, has_depth=True, min_frames=5, max_change=0.05):
+    """(factor, report) from pooled depth ratios; factor is None if not reliable.
+    The factor multiplies the camera's depth (metres) so it agrees with the colour geometry."""
+    if not has_depth:
+        return None, 'no aligned depth in the bag(s)'
+    lo, hi = DEPTH_RANGE_M[name]
     if len(ratios) < min_frames:
         return None, f'only {len(ratios)} usable frames within {lo}-{hi} m (need {min_frames})'
-    ratio = float(np.median(ratios))
-    spread_pct = float(np.percentile(ratios, 75) - np.percentile(ratios, 25)) * 100
-    report = (f'{len(ratios)} frames at {np.median(dists):.2f} m: depth reads {100 * (ratio - 1):+.2f}% vs colour '
-              f'(interquartile range {spread_pct:.2f}%)')
+    r = np.array([x[0] for x in ratios])
+    ratio = float(np.median(r))
+    spread_pct = float(np.percentile(r, 75) - np.percentile(r, 25)) * 100
+    report = (f'{len(r)} frames at {np.median([x[1] for x in ratios]):.2f} m: depth reads '
+              f'{100 * (ratio - 1):+.2f}% vs colour (interquartile range {spread_pct:.2f}%)')
     if abs(1 / ratio - 1) > max_change:
         return None, report + f'; correction above {100 * max_change:.0f}% looks wrong (depth units? intrinsics?)'
     return 1 / ratio, report
@@ -476,30 +483,65 @@ def fit_intrinsics(segments, frames, board, info, min_corners, per_segment=3):
     return dict(K=K, D=D.ravel(), rms=float(rms), views=len(objs), std=std_int.ravel()[:4])
 
 
-def refine_reprojection(T_root_ee, points, X0, Z0, K, D):
-    """Jointly refine T_ee_cam (X) and T_root_board (Z) by minimising board-corner reprojection.
+def _pack(T):
+    return np.concatenate([Rotation.from_matrix(T[:3, :3]).as_rotvec(), T[:3, 3]])
 
-    points: per sample (object points (N, 3), image points (N, 2)).
+
+def _unpack(x):
+    return make_T(Rotation.from_rotvec(x[:3]).as_matrix(), x[3:6])
+
+
+def refine_reprojection(T_root_ee, points, bag_idx, X0, Zs0, K, D):
+    """Refine T_ee_cam (X) and one T_root_board per bag (Zs) by minimising board-corner reprojection.
+
+    points: per sample (object points (N, 3), image points (N, 2)); bag_idx: per sample bag index.
     """
-    def unpack(x):
-        return (make_T(Rotation.from_rotvec(x[:3]).as_matrix(), x[3:6]),
-                make_T(Rotation.from_rotvec(x[6:9]).as_matrix(), x[9:12]))
-
     def residuals(x):
-        X, Z = unpack(x)
+        X = _unpack(x[:6])
+        Zs = [_unpack(x[6 + 6 * b:12 + 6 * b]) for b in range(len(Zs0))]
         out = []
-        for A, (obj, img) in zip(T_root_ee, points):
-            T = inv_T(A @ X) @ Z
+        for A, (obj, img), b in zip(T_root_ee, points, bag_idx):
+            T = inv_T(A @ X) @ Zs[b]
             proj, _ = cv2.projectPoints(obj, cv2.Rodrigues(T[:3, :3])[0], T[:3, 3], K, D)
             out.append((proj.reshape(-1, 2) - img).ravel())
         return np.concatenate(out)
 
-    x0 = np.concatenate([Rotation.from_matrix(X0[:3, :3]).as_rotvec(), X0[:3, 3],
-                         Rotation.from_matrix(Z0[:3, :3]).as_rotvec(), Z0[:3, 3]])
-    sol = least_squares(residuals, x0, loss='soft_l1', f_scale=1.0, x_scale='jac')
-    X, Z = unpack(sol.x)
+    sol = least_squares(residuals, np.concatenate([_pack(X0)] + [_pack(Z) for Z in Zs0]),
+                        loss='soft_l1', f_scale=1.0, x_scale='jac')
     r = residuals(sol.x).reshape(-1, 2)
-    return X, Z, float(np.sqrt(np.mean(np.sum(r ** 2, 1))))
+    return (_unpack(sol.x[:6]), [_unpack(sol.x[6 + 6 * b:12 + 6 * b]) for b in range(len(Zs0))],
+            float(np.sqrt(np.mean(np.sum(r ** 2, 1)))))
+
+
+def refine_3d(T_root_ee, T_cam_board, bag_idx, X0, board_corners, n_bags):
+    """Refine T_ee_cam so the board corners, placed through the arm, agree within each bag
+    (the board is fixed per bag; its pose is the per-bag mean). Robust (soft L1, 5 mm scale)."""
+    def residuals(x):
+        X = _unpack(x)
+        out = []
+        for b in range(n_bags):
+            boards = [A @ X @ B for A, B, i in zip(T_root_ee, T_cam_board, bag_idx) if i == b]
+            if not boards:
+                continue
+            ref = mean_T(boards)
+            ref_pts = board_corners @ ref[:3, :3].T + ref[:3, 3]
+            out += [((board_corners @ T[:3, :3].T + T[:3, 3]) - ref_pts).ravel() for T in boards]
+        return np.concatenate(out)
+
+    return _unpack(least_squares(residuals, _pack(X0), loss='soft_l1', f_scale=0.005).x)
+
+
+def board_consistency(T_root_ee, T_cam_board, bag_idx, X, Zs=None):
+    """Per-sample board position/angle error vs the bag's board pose (given, or the per-bag mean)."""
+    boards = [A @ X @ B for A, B in zip(T_root_ee, T_cam_board)]
+    n_bags = max(bag_idx) + 1
+    if Zs is None:
+        Zs = [mean_T([T for T, i in zip(boards, bag_idx) if i == b]) for b in range(n_bags)]
+    mm, deg = np.zeros(len(boards)), np.zeros(len(boards))
+    for k, (T, b) in enumerate(zip(boards, bag_idx)):
+        m, d = spread([T], Zs[b])
+        mm[k], deg[k] = m[0], d[0]
+    return mm, deg, Zs
 
 
 def load_intrinsics(path):
@@ -521,9 +563,33 @@ def rotation_diversity_deg(Ts):
     return max(np.degrees((rots[i].inv() * rots).magnitude()).max() for i in range(len(rots)))
 
 
+def apply_intrinsics(infos, from_file, path, bag):
+    """Override camera_info intrinsics with the file's; returns {camera: source}."""
+    source = {name: 'camera_info' for name in infos}
+    for name, v in from_file.items():
+        if name not in infos:
+            continue
+        size = (infos[name]['width'], infos[name]['height'])
+        if size != (v['width'], v['height']):
+            raise SystemExit(f'{path}: {name} intrinsics are for {v["width"]}x{v["height"]} but the '
+                             f'{name} images in {bag} are {size[0]}x{size[1]}; update the file for this profile')
+        K0, K1 = infos[name]['K'], v['K']
+        print(f'  {name} intrinsics from {path}: fx {K1[0, 0]:.1f} fy {K1[1, 1]:.1f} cx {K1[0, 2]:.1f} '
+              f'cy {K1[1, 2]:.1f} (camera_info: fx {K0[0, 0]:.1f} fy {K0[1, 1]:.1f} cx {K0[0, 2]:.1f} '
+              f'cy {K0[1, 2]:.1f})')
+        if abs(K1[0, 0] / K0[0, 0] - 1) > 0.02:
+            print(f'     note: the bag\'s {name} camera_info focal length differs by '
+                  f'{100 * (K0[0, 0] / K1[0, 0] - 1):+.1f}%')
+        infos[name] = dict(infos[name], K=K1, D=v['D'])
+        source[name] = f'file {path}'
+    return source
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('bag_dir', type=Path)
+    ap.add_argument('bags', type=Path, nargs='+', metavar='BAG',
+                    help='calibration bag(s); several bags are combined (same camera setup, the board may '
+                         'be in a different place in each)')
     ap.add_argument('out', type=Path, help='output YAML')
     ap.add_argument('--squares-x', type=int, default=7)
     ap.add_argument('--squares-y', type=int, default=5)
@@ -538,9 +604,9 @@ def main():
     ap.add_argument('--debug-dir', type=Path, help='write annotated detections here')
     ap.add_argument('--use-camera-info-intrinsics', action='store_true',
                     help='use the wrist camera_info K/D as published instead of fitting them '
-                         'from the board views in the bag')
+                         'from the board views (only without --intrinsics)')
     ap.add_argument('--no-depth-scale', action='store_true',
-                    help='do not estimate depth_scale from the aligned depth in the bag')
+                    help='do not estimate depth_scale from the aligned depth in the bag(s)')
     ap.add_argument('--joints', choices=['tf', 'absolute'], default='tf',
                     help="arm pose from /tf (motor-side joint positions) or corrected with the "
                          "link-side encoders in /dynamic_joint_states ('absolute'; TIAGo Pro SEA arm)")
@@ -550,112 +616,165 @@ def main():
     args = ap.parse_args()
 
     board = make_board(args)
-    ee_t, ee, images, infos = read_bag(args.bag_dir, args.joints)
-    print(f'{len(ee_t)} EE poses, ' + ', '.join(f'{k}: {len(v[0])} images' for k, v in images.items()))
-    for name, info in infos.items():
-        if info['model'] not in ('plumb_bob', 'rational_polynomial', '') and np.any(info['D']):
-            print(f'WARNING {name}: distortion model {info["model"]!r} with non-zero coefficients; '
-                  'treated as OpenCV plumb_bob')
     if args.debug_dir:
         args.debug_dir.mkdir(parents=True, exist_ok=True)
-
-    # ---- wrist: one detection per still period
-    w_t, w_frames = (np.asarray(images['wrist'][0], np.int64), images['wrist'][1])
-    order = np.argsort(w_t, kind='stable')
-    w_t, w_frames = w_t[order], [w_frames[i] for i in order]
-    segments = still_segments(w_t, ee_t, ee, args.still_window_s, args.still_trans_mm,
-                              args.still_rot_deg, max_gap_s=0.3)
-    print(f'{len(segments)} still periods')
-
-    wrist_info_published = dict(infos['wrist'])
-    intr_fit = None
-    intr_source = {name: 'camera_info' for name in infos}
     from_file = load_intrinsics(args.intrinsics) if args.intrinsics else {}
-    for name, v in from_file.items():
-        if name not in infos:
-            continue
-        size = (infos[name]['width'], infos[name]['height'])
-        if size != (v['width'], v['height']):
-            raise SystemExit(f'{args.intrinsics}: {name} intrinsics are for {v["width"]}x{v["height"]} but the '
-                             f'bag\'s {name} images are {size[0]}x{size[1]}; update the file for this profile')
-        K0, K1 = infos[name]['K'], v['K']
-        print(f'{name} intrinsics from {args.intrinsics}: fx {K1[0, 0]:.1f} fy {K1[1, 1]:.1f} cx {K1[0, 2]:.1f} '
-              f'cy {K1[1, 2]:.1f} (camera_info: fx {K0[0, 0]:.1f} fy {K0[1, 1]:.1f} cx {K0[0, 2]:.1f} '
-              f'cy {K0[1, 2]:.1f})')
-        if abs(K1[0, 0] / K0[0, 0] - 1) > 0.02:
-            print(f'   note: the bag\'s {name} camera_info focal length differs by '
-                  f'{100 * (K0[0, 0] / K1[0, 0] - 1):+.1f}%')
-        infos[name] = dict(infos[name], K=K1, D=v['D'])
-        intr_source[name] = f'file {args.intrinsics}'
-    if 'wrist' not in from_file and not args.use_camera_info_intrinsics:
-        intr_fit = fit_intrinsics(segments, w_frames, board, infos['wrist'], args.min_corners)
-        if intr_fit is None:
-            print('WARNING: too few board views to fit wrist intrinsics; using camera_info')
-        else:
-            K0, K1 = infos['wrist']['K'], intr_fit['K']
-            print(f"wrist intrinsics fitted from {intr_fit['views']} views ({intr_fit['rms']:.3f} px): "
-                  f"fx {K1[0, 0]:.1f} fy {K1[1, 1]:.1f} cx {K1[0, 2]:.1f} cy {K1[1, 2]:.1f}  "
-                  f"(camera_info: fx {K0[0, 0]:.1f} fy {K0[1, 1]:.1f} cx {K0[0, 2]:.1f} cy {K0[1, 2]:.1f})")
-            if abs(K1[0, 0] / K0[0, 0] - 1) > 0.02:
-                print(f'WARNING: camera_info focal length is off by {100 * (K0[0, 0] / K1[0, 0] - 1):+.1f}%; '
-                      'use the fitted intrinsics for point clouds too')
-            infos['wrist'] = dict(infos['wrist'], K=K1, D=intr_fit['D'])
-            intr_source['wrist'] = 'fitted from board views'
+    multi = len(args.bags) > 1
 
-    T_root_ee, T_cam_board, sample_times, points = [], [], [], []
-    for k, seg in enumerate(segments):
-        best = best_detection(seg, w_frames, board, infos['wrist'], args.min_corners,
-                              args.max_reproj_px)
-        if best is None:
-            print(f'  still period {k}: no usable board detection')
-            continue
-        i, det, bgr = best
-        T_root_ee.append(pose7_to_T(interp_pose(ee_t.astype(np.float64), ee,
-                                                np.array([float(w_t[i])]))[0]))
-        T_cam_board.append(det[0])
-        sample_times.append(int(w_t[i]))
-        obj, img = board.matchImagePoints(*det[3])
-        points.append((obj.reshape(-1, 3), img.reshape(-1, 2)))
-        print(f'  still period {k}: {det[2]} corners, {det[1]:.2f} px, '
-              f'board at {np.linalg.norm(det[0][:3, 3]):.2f} m')
-        if args.debug_dir:
-            save_debug(args.debug_dir / f'wrist_{len(T_cam_board) - 1:02d}.jpg', bgr, det,
-                       infos['wrist'], board)
+    # ---- pass 1, one bag at a time: wrist detections at held poses, scene detections, depth ratios
+    T_root_ee, T_cam_board, points, bag_idx = [], [], [], []
+    scene_dets = []                       # (bag index, T_scene_board, reprojection px)
+    ratios = {'wrist': [], 'scene': []}
+    has_depth = {'wrist': False, 'scene': False}
+    infos0, intr_source, wrist_info_published, intr_fit = None, None, None, None
+    for b, bag in enumerate(args.bags):
+        print(f'\n== bag {b}: {bag}')
+        ee_t, ee, images, infos = read_bag(bag, args.joints)
+        print(f'{len(ee_t)} EE poses, ' + ', '.join(f'{k}: {len(v[0])} images' for k, v in images.items()))
+        for name, info in infos.items():
+            if info['model'] not in ('plumb_bob', 'rational_polynomial', '') and np.any(info['D']):
+                print(f'WARNING {name}: distortion model {info["model"]!r} with non-zero coefficients; '
+                      'treated as OpenCV plumb_bob')
+        published = dict(infos['wrist'])
+        source = apply_intrinsics(infos, from_file, args.intrinsics, bag)
+
+        w_t, w_frames = (np.asarray(images['wrist'][0], np.int64), images['wrist'][1])
+        order = np.argsort(w_t, kind='stable')
+        w_t, w_frames = w_t[order], [w_frames[i] for i in order]
+        segments = still_segments(w_t, ee_t, ee, args.still_window_s, args.still_trans_mm,
+                                  args.still_rot_deg, max_gap_s=0.3)
+        print(f'{len(segments)} still periods')
+
+        if 'wrist' not in from_file and not args.use_camera_info_intrinsics:
+            if intr_fit is None:  # fitted once, on the first bag, and reused for the others
+                intr_fit = fit_intrinsics(segments, w_frames, board, infos['wrist'], args.min_corners) or {}
+                if not intr_fit:
+                    print('WARNING: too few board views to fit wrist intrinsics; using camera_info')
+                else:
+                    K0, K1 = infos['wrist']['K'], intr_fit['K']
+                    print(f"wrist intrinsics fitted from {intr_fit['views']} views ({intr_fit['rms']:.3f} px): "
+                          f"fx {K1[0, 0]:.1f} fy {K1[1, 1]:.1f} cx {K1[0, 2]:.1f} cy {K1[1, 2]:.1f}  "
+                          f"(camera_info: fx {K0[0, 0]:.1f} fy {K0[1, 1]:.1f} cx {K0[0, 2]:.1f} cy {K0[1, 2]:.1f})")
+            if intr_fit:
+                infos['wrist'] = dict(infos['wrist'], K=intr_fit['K'], D=intr_fit['D'])
+                source['wrist'] = 'fitted from board views' + (' of the first bag' if multi else '')
+        if infos0 is None:
+            infos0, intr_source, wrist_info_published = infos, source, published
+
+        tag = f'b{b}_' if multi else ''
+        times = []
+        for k, seg in enumerate(segments):
+            best = best_detection(seg, w_frames, board, infos['wrist'], args.min_corners, args.max_reproj_px)
+            if best is None:
+                print(f'  still period {k}: no usable board detection')
+                continue
+            i, det, bgr = best
+            T_root_ee.append(pose7_to_T(interp_pose(ee_t.astype(np.float64), ee, np.array([float(w_t[i])]))[0]))
+            T_cam_board.append(det[0])
+            obj, img = board.matchImagePoints(*det[3])
+            points.append((obj.reshape(-1, 3), img.reshape(-1, 2)))
+            bag_idx.append(b)
+            times.append(int(w_t[i]))
+            print(f'  still period {k}: {det[2]} corners, {det[1]:.2f} px, board at {np.linalg.norm(det[0][:3, 3]):.2f} m')
+            if args.debug_dir:
+                save_debug(args.debug_dir / f'{tag}wrist_{len(times) - 1:02d}.jpg', bgr, det, infos['wrist'], board)
+        n_bag = len(times)
+        print(f'{n_bag} usable wrist poses in this bag')
+
+        scene_frames = []
+        if images['scene'][0] and 'scene' in infos and times:
+            s_t = np.asarray(images['scene'][0], np.int64)
+            lo, hi = min(times) - int(30e9), max(times) + int(30e9)
+            for i in np.flatnonzero((s_t >= lo) & (s_t <= hi))[::5]:  # every 5th frame
+                bgr = cv2.imdecode(np.frombuffer(images['scene'][1][i], np.uint8), cv2.IMREAD_COLOR)
+                det = detect_board_pose(bgr, board, infos['scene']['K'], infos['scene']['D'], args.min_corners)
+                if det is None or det[1] > args.max_reproj_px:
+                    continue
+                scene_dets.append((b, det[0], det[1]))
+                scene_frames.append((int(s_t[i]), det[0], board.matchImagePoints(*det[3])[1].reshape(-1, 2)))
+                if args.debug_dir and len(scene_frames) <= 10:
+                    save_debug(args.debug_dir / f'{tag}scene_{len(scene_frames) - 1:02d}.jpg', bgr, det,
+                               infos['scene'], board)
+            print(f'scene camera: board detected in {len(scene_frames)} frames')
+
+        if not args.no_depth_scale:
+            depth = read_depth(bag)
+            wrist_frames = [(t, B, p[1]) for t, B, p in zip(times, T_cam_board[-n_bag:], points[-n_bag:])] if n_bag else []
+            for name, frames in (('wrist', wrist_frames), ('scene', scene_frames)):
+                has_depth[name] |= len(depth[name][0]) > 0
+                ratios[name] += depth_ratios(name, frames, depth, infos[name])
+        del images  # free this bag's images before reading the next one
+
+    infos = infos0
+    n_bags = len(args.bags)
     if len(T_root_ee) < 5:
         raise SystemExit(f'only {len(T_root_ee)} usable wrist samples; need at least 5 (aim for 15+)')
-
     div = rotation_diversity_deg(T_root_ee)
-    print(f'\n{len(T_root_ee)} wrist samples; largest rotation between EE poses: {div:.0f} deg')
+    counts = [bag_idx.count(b) for b in range(n_bags)]
+    print(f'\n{len(T_root_ee)} wrist samples' + (f' ({" + ".join(map(str, counts))} from {n_bags} bags)' if multi else '')
+          + f'; largest rotation between EE poses: {div:.0f} deg')
     if div < 30:
         print('WARNING: little rotation between poses; the hand-eye result is poorly constrained')
 
-    best, results = solve_hand_eye(T_root_ee, T_cam_board)
-    print('\nmethod        board-consistency RMS (mm)   max (mm)   max (deg)   T_ee_wrist xyz (m)')
-    for name, r in results.items():
-        mark = '*' if name == best else ' '
-        print(f'{mark} {name:<11} {r["score"]:>10.2f}           {r["d_mm"].max():>8.2f}   '
-              f'{r["d_deg"].max():>8.2f}    {np.round(r["X"][:3, 3], 4)}')
-    res = results[best]
-    xs = np.stack([r['X'][:3, 3] for r in results.values()])
-    print(f'translation disagreement between methods: '
-          f'{np.linalg.norm(xs - xs.mean(0), axis=1).max() * 1000:.1f} mm')
+    # ---- wrist hand-eye: OpenCV per bag (each needs one fixed board), then joint refinements
+    starts = {}
+    for b in range(n_bags):
+        sel = [k for k, i in enumerate(bag_idx) if i == b]
+        if len(sel) < 5:
+            print(f'bag {b}: only {len(sel)} poses, used in the joint fit but not on its own')
+            continue
+        best, results = solve_hand_eye([T_root_ee[k] for k in sel], [T_cam_board[k] for k in sel])
+        print(f'\n{"bag " + str(b) + ": " if multi else ""}method        board-consistency RMS (mm)   max (mm)   max (deg)   T_ee_wrist xyz (m)')
+        for name, r in results.items():
+            print(f'{"*" if name == best else " "} {name:<11} {r["score"]:>10.2f}           {r["d_mm"].max():>8.2f}   '
+                  f'{r["d_deg"].max():>8.2f}    {np.round(r["X"][:3, 3], 4)}')
+        xs = np.stack([r['X'][:3, 3] for r in results.values()])
+        print(f'translation disagreement between methods: {np.linalg.norm(xs - xs.mean(0), axis=1).max() * 1000:.1f} mm')
+        starts[f'hand-eye ({best}{", bag " + str(b) if multi else ""})'] = results[best]['X']
+    if not starts:
+        raise SystemExit('no bag has 5 or more usable poses')
 
-    T_ee_wrist, T_root_board, reproj = refine_reprojection(
-        T_root_ee, points, res['X'], res['board_mean'], infos['wrist']['K'], infos['wrist']['D'])
-    boards = [A @ T_ee_wrist @ B for A, B in zip(T_root_ee, T_cam_board)]
-    d_mm, d_deg = spread(boards, T_root_board)
-    print(f'\nrefined on board-corner reprojection: {reproj:.2f} px; board consistency '
-          f'RMS {np.sqrt(np.mean(d_mm ** 2)):.2f} mm, max {d_mm.max():.2f} mm / {d_deg.max():.2f} deg; '
-          f'T_ee_wrist xyz {np.round(T_ee_wrist[:3, 3], 4)}')
+    def rms(X, Zs=None):
+        mm, deg, Zs = board_consistency(T_root_ee, T_cam_board, bag_idx, X, Zs)
+        return float(np.sqrt(np.mean(mm ** 2))), mm, deg, Zs
+
+    init_label = min(starts, key=lambda k: rms(starts[k])[0])
+    X0 = starts[init_label]
+    Zs0 = rms(X0)[3]
+    candidates = {k: (X, None) for k, X in starts.items()}
+    corners = np.asarray(board.getChessboardCorners(), np.float64)
+    candidates['refined on 3D board agreement'] = (refine_3d(T_root_ee, T_cam_board, bag_idx, X0, corners, n_bags), None)
+    X_px, Zs_px, reproj = refine_reprojection(T_root_ee, points, bag_idx, X0, Zs0, infos['wrist']['K'], infos['wrist']['D'])
+    candidates['refined on board-corner reprojection'] = (X_px, Zs_px)
+    # Pixel refinement can trade 3D agreement for pixels when the arm's own pose error dominates,
+    # so keep whichever candidate agrees best in 3D (what point clouds need).
+    print()
+    scored = {}
+    for label, (X, Zs) in candidates.items():
+        scored[label] = rms(X, Zs)
+        r, mm, deg, _ = scored[label]
+        print(f'{label}: board consistency RMS {r:.2f} mm, max {mm.max():.2f} mm / {deg.max():.2f} deg; '
+              f'T_ee_wrist xyz {np.round(X[:3, 3], 4)}')
+    chosen = min(scored, key=lambda k: scored[k][0])
+    T_ee_wrist = candidates[chosen][0]
+    _, d_mm, d_deg, Zs = scored[chosen]
+    print(f'-> using {chosen}')
+    if multi:
+        for b in range(n_bags):
+            sel = np.array(bag_idx) == b
+            if sel.any():
+                print(f'   bag {b}: {sel.sum()} poses, RMS {np.sqrt(np.mean(d_mm[sel] ** 2)):.2f} mm')
 
     out = dict(
         joints=args.joints,
+        bags=[str(p.resolve()) for p in args.bags],
         board=dict(squares=[args.squares_x, args.squares_y], square_mm=args.square_mm,
                    marker_mm=args.marker_mm, dictionary=args.dict),
         T_ee_wrist=T_to_dict(T_ee_wrist, EE_FRAME, infos['wrist']['frame_id'] or CAMERAS['wrist']['frame']),
-        T_root_board=T_to_dict(T_root_board, ROOT_FRAME, 'charuco_board'),
-        wrist=dict(init_method=best, refined_reprojection_px=round(reproj, 3), samples=len(T_root_ee),
-                   rotation_diversity_deg=round(float(div), 1),
+        T_root_board=T_to_dict(Zs[0], ROOT_FRAME, 'charuco_board'),
+        wrist=dict(result=chosen, refined_reprojection_px=round(reproj, 3), samples=len(T_root_ee),
+                   samples_per_bag=counts, rotation_diversity_deg=round(float(div), 1),
+                   board_consistency_rms_mm=round(float(np.sqrt(np.mean(d_mm ** 2))), 2),
                    board_consistency_mm=[round(float(v), 2) for v in d_mm],
                    board_consistency_deg=[round(float(v), 3) for v in d_deg],
                    intrinsics=dict(source=intr_source['wrist'],
@@ -665,59 +784,49 @@ def main():
                    camera_info_intrinsics=dict(K=wrist_info_published['K'].tolist(),
                                                D=wrist_info_published['D'].tolist())),
     )
+    if multi:
+        out['T_root_boards'] = [T_to_dict(Z, ROOT_FRAME, f'charuco_board_bag{b}') for b, Z in enumerate(Zs)]
 
-    scene_frames = []
-    # ---- scene: fixed camera, fixed board -> every detection gives T_root_scene
-    if images['scene'][0] and 'scene' in infos:
-        s_t = np.asarray(images['scene'][0], np.int64)
-        lo, hi = min(sample_times) - int(30e9), max(sample_times) + int(30e9)
-        idx = [i for i in np.flatnonzero((s_t >= lo) & (s_t <= hi))][::5]  # every 5th frame
-        T_scenes, rms_list = [], []
-        for i in idx:
-            bgr = cv2.imdecode(np.frombuffer(images['scene'][1][i], np.uint8), cv2.IMREAD_COLOR)
-            det = detect_board_pose(bgr, board, infos['scene']['K'], infos['scene']['D'],
-                                    args.min_corners)
-            if det is None or det[1] > args.max_reproj_px:
-                continue
-            T_scenes.append(T_root_board @ inv_T(det[0]))
-            rms_list.append(det[1])
-            scene_frames.append((int(s_t[i]), det[0], board.matchImagePoints(*det[3])[1].reshape(-1, 2)))
-            if args.debug_dir and len(T_scenes) <= 10:
-                save_debug(args.debug_dir / f'scene_{len(T_scenes) - 1:02d}.jpg', bgr, det,
-                           infos['scene'], board)
-        if T_scenes:
-            T_root_scene = mean_T(T_scenes)
-            d_mm, d_deg = spread(T_scenes, T_root_scene)
-            print(f'\nscene: {len(T_scenes)} detections, reprojection {np.mean(rms_list):.2f} px, '
-                  f'spread {d_mm.max():.1f} mm / {d_deg.max():.2f} deg, '
-                  f'camera at {np.round(T_root_scene[:3, 3], 3)} in {ROOT_FRAME}')
-            out['T_torso_scene'] = T_to_dict(T_root_scene, ROOT_FRAME,
-                                             infos['scene']['frame_id'] or CAMERAS['scene']['frame'])
-            out['scene'] = dict(detections=len(T_scenes), spread_max_mm=round(float(d_mm.max()), 2),
-                                spread_max_deg=round(float(d_deg.max()), 3),
-                                intrinsics=dict(source=intr_source['scene'], K=np.asarray(infos['scene']['K']).tolist(),
-                                                D=np.asarray(infos['scene']['D']).tolist(),
-                                                width=infos['scene']['width'], height=infos['scene']['height']),
-                                note=f'valid only at the torso height used during calibration')
-        else:
-            print('\nscene: board never detected; T_torso_scene not computed')
+    # ---- scene: fixed camera; each detection gives T_root_scene through its bag's board pose
+    if scene_dets:
+        T_scenes = [Zs[b] @ inv_T(T_sb) for b, T_sb, _ in scene_dets]
+        T_root_scene = mean_T(T_scenes)
+        d_mm, d_deg = spread(T_scenes, T_root_scene)
+        print(f'\nscene: {len(T_scenes)} detections, reprojection {np.mean([d[2] for d in scene_dets]):.2f} px, '
+              f'spread {d_mm.max():.1f} mm / {d_deg.max():.2f} deg, '
+              f'camera at {np.round(T_root_scene[:3, 3], 3)} in {ROOT_FRAME}')
+        if multi:
+            per_bag = {b: mean_T([T for T, d in zip(T_scenes, scene_dets) if d[0] == b])
+                       for b in sorted({d[0] for d in scene_dets})}
+            for b, T in per_bag.items():
+                mm, deg = spread([T], T_root_scene)
+                print(f'   bag {b}: camera {mm[0]:.1f} mm / {deg[0]:.2f} deg from the combined estimate')
+                if mm[0] > 10 or deg[0] > 1:
+                    print('   WARNING: the bags disagree on the scene camera pose; did the D435, torso or base '
+                          'move between recordings?')
+        out['T_torso_scene'] = T_to_dict(T_root_scene, ROOT_FRAME, infos['scene']['frame_id'] or CAMERAS['scene']['frame'])
+        out['scene'] = dict(detections=len(T_scenes), spread_max_mm=round(float(d_mm.max()), 2),
+                            spread_max_deg=round(float(d_deg.max()), 3),
+                            intrinsics=dict(source=intr_source['scene'], K=np.asarray(infos['scene']['K']).tolist(),
+                                            D=np.asarray(infos['scene']['D']).tolist(),
+                                            width=infos['scene']['width'], height=infos['scene']['height']),
+                            note='valid only at the torso height used during calibration')
+    else:
+        print('\nscene: board never detected; T_torso_scene not computed')
 
-    # ---- depth scale: each camera's depth vs the board pose from its colour image
+    # ---- depth scale: each camera's depth vs the board pose from its colour image (pooled over bags)
     if not args.no_depth_scale:
-        depth = read_depth(args.bag_dir)
-        frames = {'wrist': [(t, B, p[1]) for t, B, p in zip(sample_times, T_cam_board, points)],
-                  'scene': scene_frames if 'T_torso_scene' in out else []}
         scales, reports = {}, {}
         print('\ndepth scale:')
         for name in ('wrist', 'scene'):
-            factor, reports[name] = estimate_depth_scale(name, frames[name], depth, infos[name])
+            factor, reports[name] = depth_scale_from_ratios(name, ratios[name], has_depth[name])
             print(f'  {name}: {reports[name]}' + (f' -> depth_scale {factor:.4f}' if factor else ' -> not set (1.0)'))
             if factor:
                 scales[name] = round(factor, 4)
         if scales:
             out['depth_scale'] = dict(wrist=scales.get('wrist', 1.0), scene=scales.get('scene', 1.0),
-                                      source=f'board depth vs colour pose in {args.bag_dir}',
-                                      details={k: v for k, v in reports.items()})
+                                      source='board depth vs colour pose in ' + ', '.join(map(str, args.bags)),
+                                      details=reports)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with open(args.out, 'w') as f:
