@@ -169,4 +169,20 @@ python3 scripts/tiago_bag_to_zarr.py <session>/bag data/<task>_pc.zarr --fps 10 
   --point-cloud calib/cameras.yaml --max-episodes 1 --preview-ply calib/preview   # check the crop box first
 ```
 
-See `python3 scripts/tiago_bag_to_zarr.py --help` for the point-cloud options (`--crop`, `--num-points`, `--voxel-mm`, `--table-margin-mm`).
+See `python3 scripts/tiago_bag_to_zarr.py --help` for the point-cloud options (`--crop`, `--num-points`, `--voxel-mm`, `--table-margin-mm`, `--table-mode`, `--wrist-max-depth`).
+
+### If table points survive in the clouds
+
+The wrist D405 sees the white table higher than the D435 does: within a few mm at 0.2–0.3 m, but 15–20 mm too high (some points 30–40 mm) at 0.4–0.5 m, with a tilt that changes with the arm pose.
+With the default table removal (one plane for both cameras) those wrist table points pass the 1 cm margin, and in `session_20261215_054055` they took 40–75% of the 1024 points.
+Two options, both off by default:
+
+- `--table-mode per-camera`: each camera's table is removed with its own plane (the D435 plane once per episode, the wrist plane refitted every frame; a wrist fit more than 3 cm or 8° from the D435 plane falls back to it). The converter prints how often it fell back.
+- `--wrist-max-depth 0.35`: ignore wrist depth beyond 0.35 m, where it is least accurate. The D435 still covers the far part of the scene.
+
+On that session, using both (with `--crop 0.45 -0.45 -0.35 1.10 0.55 0.20`) cut the table-height points from a median of 37–75% per episode to 15–27%, and raised the cylinder's share from 10–25% to 26–42%:
+
+```bash
+python3 scripts/tiago_bag_to_zarr.py <session>/bag data/<task>_pc.zarr --fps 10 --point-cloud calib/cameras.yaml \
+  --table-mode per-camera --wrist-max-depth 0.35 --crop 0.45 -0.45 -0.35 1.10 0.55 0.20
+```

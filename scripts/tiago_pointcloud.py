@@ -10,6 +10,16 @@ Pipeline per frame, everything in torso_lift_link (the frame of state and action
   aligned depth -> metres (x depth_scale) -> clip to the camera's working range
   -> back-project with the colour intrinsics -> transform (wrist: T_torso_ee(t) @ T_ee_wrist)
   -> merge -> crop box -> remove the table plane -> voxel downsample -> farthest point sampling
+
+Table removal (table_mode):
+  fused       (default) one plane, fitted on the merged cloud of the episode's first frame,
+              removes the table from both cameras.
+  per-camera  each camera's table is removed with its own plane: the scene camera's plane is
+              fitted once per episode, the wrist camera's plane is refitted every frame. The wrist
+              D405 sees the table 5-20 mm higher than the D435, with a tilt that changes with the
+              arm pose, so with one plane its table points survive the margin. A wrist fit that is
+              more than 3 cm or 8 deg away from the scene plane (e.g. it locked onto an object top)
+              falls back to the scene plane.
 Output: (num_points, 6) float32, xyz in metres + rgb in [0, 1].
 """
 
@@ -132,7 +142,15 @@ def fit_table_plane(xyz, max_tilt_deg=10.0, tol=0.005, iters=300, seed=0):
 
 class PointCloudBuilder:
     def __init__(self, calib_path, num_points=1024, crop=None, voxel=0.005, table_margin=0.01,
-                 cameras=('wrist', 'scene'), depth_unit_m=0.001):
+                 cameras=('wrist', 'scene'), depth_unit_m=0.001, table_mode='fused', wrist_max_depth=None):
+        if table_mode not in ('fused', 'per-camera'):
+            raise ValueError(f'table_mode must be fused or per-camera, not {table_mode!r}')
+        self.table_mode = table_mode
+        # per-builder copy; wrist_max_depth shortens the wrist range (D405 depth on the white
+        # table is biased upwards by 15-20 mm at 0.4-0.5 m but within ~4 mm at 0.2-0.3 m)
+        self.depth_range = dict(DEPTH_RANGE_M)
+        if wrist_max_depth is not None:
+            self.depth_range['wrist'] = (DEPTH_RANGE_M['wrist'][0], float(wrist_max_depth))
         cal = yaml.safe_load(open(calib_path))
         self.cal = cal
         self.X = np.array(cal['T_ee_wrist']['matrix'])
@@ -148,13 +166,16 @@ class PointCloudBuilder:
         self.table_margin = table_margin
         self.cameras = tuple(cameras)
         self.table = None  # (normal, d), set by set_table() or the first frame
+        self.table_cam = {}  # per-camera mode: name -> (normal, d); the wrist entry is per frame
+        self.table_stats = {'wrist_fits': 0, 'wrist_fallbacks': 0}
 
     def config(self):
         return dict(num_points=self.num_points, voxel_m=self.voxel, table_margin_m=self.table_margin,
+                    table_mode=self.table_mode,
                     crop=None if self.crop is None else [list(map(float, self.crop[0])), list(map(float, self.crop[1]))],
                     cameras=list(self.cameras), depth_scale={k: self.cal.get('depth_scale', {}).get(k, 1.0)
                                                              for k in ('wrist', 'scene')},
-                    depth_range_m={k: list(v) for k, v in DEPTH_RANGE_M.items()},
+                    depth_range_m={k: list(v) for k, v in self.depth_range.items()},
                     frame='torso_lift_link', channels='xyz (m) + rgb [0, 1]')
 
     def camera_points(self, name, depth_raw, rgb, T_torso_cam):
@@ -164,7 +185,7 @@ class PointCloudBuilder:
         if rays.shape[:2] != (h, w):
             raise ValueError(f'{name}: depth {w}x{h} does not match intrinsics {rays.shape[1]}x{rays.shape[0]}')
         z = depth_raw.astype(np.float64) * self.scale[name]
-        lo, hi = DEPTH_RANGE_M[name]
+        lo, hi = self.depth_range[name]
         valid = (z > lo) & (z < hi)
         z = z[valid]
         xyz = np.column_stack([rays[valid] * z[:, None], z])
@@ -178,21 +199,62 @@ class PointCloudBuilder:
         self.table = fit_table_plane(xyz)
         return self.table
 
+    def reset_table(self):
+        """Forget the fitted table planes (call at the start of every episode)."""
+        self.table = None
+        self.table_cam = {}
+
+    @staticmethod
+    def _subsample(xyz, n, seed):
+        if len(xyz) <= n:
+            return xyz
+        return xyz[np.random.default_rng(seed).choice(len(xyz), n, replace=False)]
+
+    def _camera_table(self, name, xyz, seed, max_dz=0.03, max_angle_deg=8.0):
+        """per-camera mode: the plane used to remove this camera's table points."""
+        if name != 'wrist':
+            if name not in self.table_cam:
+                self.table_cam[name] = fit_table_plane(self._subsample(xyz, 50000, seed))
+            return self.table_cam[name]
+        ref = self.table_cam.get('scene')
+        self.table_stats['wrist_fits'] += 1
+        plane = fit_table_plane(self._subsample(xyz, 30000, seed), seed=seed)
+        if plane is None or ref is None:
+            if plane is None:
+                self.table_stats['wrist_fallbacks'] += 1
+            return plane if plane is not None else ref
+        (n, d), (n0, d0) = plane, ref
+        c = np.median(xyz[:, :2], axis=0)  # compare the two planes' heights under the wrist points
+        dz = (d - n[:2] @ c) / n[2] - (d0 - n0[:2] @ c) / n0[2]
+        angle = np.degrees(np.arccos(np.clip(n @ n0, -1.0, 1.0)))
+        if abs(dz) > max_dz or angle > max_angle_deg:
+            self.table_stats['wrist_fallbacks'] += 1
+            return ref
+        return plane
+
     def build(self, wrist=None, scene=None, T_torso_ee=None, seed=0, return_dense=False):
         """wrist/scene: (raw depth uint16, rgb uint8) or None. Returns (num_points, 6) float32."""
-        parts = []
+        parts = {}
+        if 'scene' in self.cameras and scene is not None:  # scene first: per-camera mode needs its plane
+            parts['scene'] = self.camera_points('scene', *scene, self.T_torso_scene)
         if 'wrist' in self.cameras and wrist is not None:
-            parts.append(self.camera_points('wrist', *wrist, T_torso_ee @ self.X))
-        if 'scene' in self.cameras and scene is not None:
-            parts.append(self.camera_points('scene', *scene, self.T_torso_scene))
+            parts['wrist'] = self.camera_points('wrist', *wrist, T_torso_ee @ self.X)
         if not parts:
             raise ValueError('no camera data')
-        xyz = np.concatenate([p[0] for p in parts])
-        rgb = np.concatenate([p[1] for p in parts])
         if self.crop is not None:
-            keep = np.all((xyz >= self.crop[0]) & (xyz <= self.crop[1]), axis=1)
-            xyz, rgb = xyz[keep], rgb[keep]
-        if self.table_margin is not None:
+            for name, (xyz, rgb) in parts.items():
+                keep = np.all((xyz >= self.crop[0]) & (xyz <= self.crop[1]), axis=1)
+                parts[name] = (xyz[keep], rgb[keep])
+        if self.table_margin is not None and self.table_mode == 'per-camera':
+            for name, (xyz, rgb) in parts.items():
+                plane = self._camera_table(name, xyz, seed) if len(xyz) else None
+                if plane is not None:
+                    n, d = plane
+                    keep = xyz @ n - d > self.table_margin
+                    parts[name] = (xyz[keep], rgb[keep])
+        xyz = np.concatenate([p[0] for p in parts.values()])
+        rgb = np.concatenate([p[1] for p in parts.values()])
+        if self.table_margin is not None and self.table_mode == 'fused':
             if self.table is None:
                 self.set_table(xyz)
             if self.table is not None:

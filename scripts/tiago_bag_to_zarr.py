@@ -199,7 +199,8 @@ def episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview=None):
     that depth frame; the wrist camera pose uses the EE pose at the wrist depth stamp.
     """
     from tiago_pointcloud import decode_compressed_depth, write_ply
-    builder.table = None  # refit the table plane on this episode's first frame
+    builder.reset_table()  # refit the table plane(s) on this episode's first frame
+    builder.table_stats = {'wrist_fits': 0, 'wrist_fallbacks': 0}
     clouds, worst_ms = [], 0.0
     for k, t in enumerate(grid):
         frames = {}
@@ -311,6 +312,13 @@ def main():
     pc.add_argument('--voxel-mm', type=float, default=5.0, help='voxel size before sampling (0: off)')
     pc.add_argument('--table-margin-mm', type=float, default=10.0,
                     help='drop points within this height above the fitted table plane (negative: keep the table)')
+    pc.add_argument('--table-mode', choices=['fused', 'per-camera'], default='fused',
+                    help='fused (default): one table plane for both cameras, fitted per episode; '
+                         'per-camera: a plane per camera, the wrist one refitted every frame '
+                         '(use when wrist table points survive the margin)')
+    pc.add_argument('--wrist-max-depth', type=float, metavar='M',
+                    help='ignore wrist (D405) depth beyond this many metres (default: 0.5); '
+                         'its depth of the table grows 15-20 mm too high at 0.4-0.5 m')
     pc.add_argument('--pc-cameras', nargs='+', choices=['wrist', 'scene'], default=['wrist', 'scene'])
     pc.add_argument('--preview-ply', type=Path, metavar='DIR',
                     help="write each episode's first cloud (dense and sampled) as .ply here")
@@ -329,7 +337,8 @@ def main():
         builder = PointCloudBuilder(args.point_cloud, num_points=args.num_points, crop=args.crop,
                                     voxel=args.voxel_mm / 1000,
                                     table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
-                                    cameras=args.pc_cameras)
+                                    cameras=args.pc_cameras, table_mode=args.table_mode,
+                                    wrist_max_depth=args.wrist_max_depth)
         if args.preview_ply:
             args.preview_ply.mkdir(parents=True, exist_ok=True)
     with Reader(args.bag_dir) as reader:
@@ -367,6 +376,10 @@ def main():
         ends.append(total)
         print(f"  episode {ep['episode']:>3} ({ep.get('label', '')}): {n} steps, "
               f"{n / args.fps:.1f}s, worst image-to-grid offset {img_dt_ms:.1f}ms")
+        if builder is not None and builder.table_mode == 'per-camera':
+            st = builder.table_stats
+            print(f"      wrist table plane: fell back to the scene plane in "
+                  f"{st['wrist_fallbacks']}/{st['wrist_fits']} frames")
 
     meta_g.array('episode_ends', np.asarray(ends, dtype=np.int64), compressor=None)
     root.attrs.update(dict(
