@@ -231,13 +231,15 @@ class TrainManiFlowRoboTwinWorkspace:
                     t1_2 = time.time()
 
                     # step optimizer
-                    if self.global_step % cfg.training.gradient_accumulate_every == 0:
+                    optimizer_stepped = self.global_step % cfg.training.gradient_accumulate_every == 0
+                    if optimizer_stepped:
                         self.optimizer.step()
                         self.optimizer.zero_grad()
                         lr_scheduler.step()
                     t1_3 = time.time()
-                    # update ema
-                    if cfg.training.use_ema:
+                    # update ema (once per optimizer step, so gradient accumulation does not change the EMA schedule;
+                    # identical to before when gradient_accumulate_every == 1)
+                    if cfg.training.use_ema and optimizer_stepped:
                         ema.step(self.model)
                     t1_4 = time.time()
                     # logging

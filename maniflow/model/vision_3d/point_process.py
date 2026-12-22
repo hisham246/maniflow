@@ -3,7 +3,10 @@
 
 import torch
 import numpy as np
-import pytorch3d.ops as torch3d_ops
+try:
+    import pytorch3d.ops as torch3d_ops
+except ImportError:  # e.g. host installs without pytorch3d; fps_torch falls back to pure torch
+    torch3d_ops = None
 import random
 
 
@@ -63,6 +66,22 @@ def uniform_sampling_torch(point_cloud, num_points):
     sampled_points = point_cloud[:, indices]
     return sampled_points
 
+def _fps_indices_torch(xyz, K):
+    """Farthest point sampling in pure torch. xyz: (B, N, 3) -> indices (B, K).
+    Starts from point 0 like pytorch3d's sample_farthest_points(random_start_point=False)."""
+    B, N, _ = xyz.shape
+    idx = torch.zeros(B, K, dtype=torch.long, device=xyz.device)
+    dist = torch.full((B, N), float('inf'), device=xyz.device, dtype=xyz.dtype)
+    farthest = torch.zeros(B, dtype=torch.long, device=xyz.device)
+    batch = torch.arange(B, device=xyz.device)
+    for i in range(K):
+        idx[:, i] = farthest
+        centroid = xyz[batch, farthest].unsqueeze(1)
+        dist = torch.minimum(dist, ((xyz - centroid) ** 2).sum(-1))
+        farthest = dist.argmax(-1)
+    return idx
+
+
 def fps_torch(points, num_points=1024):
     """
     points: (B, N, C)
@@ -74,7 +93,10 @@ def fps_torch(points, num_points=1024):
     """
     B, N, C = points.shape
     K = num_points
-    if C == 3:
+    if torch3d_ops is None:
+        indices = _fps_indices_torch(points[..., :3], K)
+        sampled_points = points[torch.arange(B, device=points.device).unsqueeze(1), indices]
+    elif C == 3:
         sampled_points, indices = torch3d_ops.sample_farthest_points(points=points, K=K)
         sampled_points = sampled_points.contiguous()
     elif C > 3:

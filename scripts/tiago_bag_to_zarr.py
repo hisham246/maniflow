@@ -111,9 +111,11 @@ def nearest_index(t_src, t_query):
     return np.where(left_closer, idx - 1, idx)
 
 
-def prepare_image(jpeg_bytes, out_hw, crop_to_aspect):
+def prepare_image(jpeg_bytes, out_hw, crop_to_aspect, H=None):
     bgr = cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR)
     h, w = bgr.shape[:2]
+    if H is not None:  # undo a camera rotation (see wrist_fix in the manifest)
+        bgr = cv2.warpPerspective(bgr, H, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     oh, ow = out_hw
     if crop_to_aspect:
         target = ow / oh
@@ -192,7 +194,7 @@ def decode_rgb(jpeg_bytes):
     return cv2.cvtColor(cv2.imdecode(np.frombuffer(jpeg_bytes, np.uint8), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
 
 
-def episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview=None):
+def episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview=None, T_ee_wrist=None):
     """One fused cloud per grid time. color/depth: name -> (times_ns, compressed bytes).
 
     Each camera uses the depth frame nearest the grid time and the colour frame nearest
@@ -216,7 +218,7 @@ def episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview=None):
         T_ee[:3, :3] = quat_to_matrix(ee_w[3:])
         T_ee[:3, 3] = ee_w[:3]
         pc, (dxyz, drgb) = builder.build(wrist=frames['wrist'][:2], scene=frames['scene'][:2],
-                                         T_torso_ee=T_ee, seed=k, return_dense=True)
+                                         T_torso_ee=T_ee, seed=k, return_dense=True, T_ee_wrist=T_ee_wrist)
         clouds.append(pc)
         if preview is not None and k == 0:
             write_ply(f'{preview}_dense.ply', dxyz, drgb)
@@ -231,8 +233,11 @@ def quat_to_matrix(q):
     return np.stack([r0, r1, np.cross(r0, r1)])
 
 
-def convert_episode(ep, streams, fps, out_hw, crop, builder=None, preview=None):
-    t0, t1 = ep['start_ns'], ep['end_ns']
+def convert_episode(ep, streams, fps, out_hw, crop, builder=None, preview=None, trim_start_s=0.0,
+                    wrist_fix=None):
+    """wrist_fix: optional (H, T_ee_wrist) for episodes recorded with a rotated wrist camera:
+    H warps its images to the calibrated view, T_ee_wrist is the extrinsic its depth was taken with."""
+    t0, t1 = ep['start_ns'] + int(round(trim_start_s * 1e9)), ep['end_ns']
     grid = np.arange(t0, t1, int(round(1e9 / fps)), dtype=np.int64)
 
     def window(topic):
@@ -264,7 +269,8 @@ def convert_episode(ep, streams, fps, out_hw, crop, builder=None, preview=None):
     i_wr = nearest_index(t_wr, grid)
     img_dt_ms = max(np.abs(t_sc[i_sc] - grid).max(), np.abs(t_wr[i_wr] - grid).max()) / 1e6
     head = np.stack([prepare_image(scene[i], out_hw, crop) for i in i_sc])
-    wrist_imgs = np.stack([prepare_image(wrist[i], out_hw, crop) for i in i_wr])
+    H, T_ee_wrist = wrist_fix if wrist_fix is not None else (None, None)
+    wrist_imgs = np.stack([prepare_image(wrist[i], out_hw, crop, H) for i in i_wr])
 
     extra = {}
     if builder is not None:
@@ -273,7 +279,8 @@ def convert_episode(ep, streams, fps, out_hw, crop, builder=None, preview=None):
         for name, (t, _) in depth.items():
             if len(t) < 2:
                 raise RuntimeError(f"episode {ep['episode']}: too few {name} depth samples")
-        extra['point_cloud'], depth_dt_ms = episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview)
+        extra['point_cloud'], depth_dt_ms = episode_point_clouds(builder, grid, t_ee, ee, color, depth, preview,
+                                                                 T_ee_wrist)
         img_dt_ms = max(img_dt_ms, depth_dt_ms)
 
     return dict(
@@ -289,10 +296,117 @@ def convert_episode(ep, streams, fps, out_hw, crop, builder=None, preview=None):
     ), img_dt_ms
 
 
+def session_bag(path):
+    """A session directory (bag/ + episodes.jsonl + session_meta.json) or a bag directory."""
+    path = Path(path).expanduser()
+    return path / 'bag' if (path / 'bag' / 'metadata.yaml').exists() else path
+
+
+def wrist_fix_for(fix, calib_path):
+    """manifest wrist_fix -> (image homography, corrected T_ee_wrist).
+
+    rotvec_deg is the camera rotation R that maps the knocked camera's rays onto the calibrated
+    camera's rays (p_calibrated = R p_knocked): images are warped by K R K^-1 and the depth is
+    back-projected with T_ee_wrist @ R."""
+    import yaml
+    from scipy.spatial.transform import Rotation
+    cal = yaml.safe_load(open(calib_path))
+    K = np.array(cal['wrist']['intrinsics']['K'])
+    R = Rotation.from_rotvec(np.radians(fix['rotvec_deg'])).as_matrix()
+    T = np.eye(4)
+    T[:3, :3] = R
+    return K @ R @ np.linalg.inv(K), np.array(cal['T_ee_wrist']['matrix']) @ T
+
+
+def build_jobs(args):
+    """One job per episode: (bag_dir, episode, trim_start_s, wrist_fix or None)."""
+    typestore = get_typestore(Stores.ROS2_HUMBLE)
+    if args.manifest:
+        import yaml
+        man = yaml.safe_load(open(args.manifest))
+        root = args.manifest.resolve().parent
+        sessions = man['sessions']
+    else:
+        root, sessions = Path('.'), [dict(path=str(args.bag_dir))]
+    jobs = []
+    for s in sessions:
+        bag = session_bag(root / Path(s['path']).expanduser())
+        with Reader(bag) as reader:
+            episodes = load_episodes(bag.parent if bag.name == 'bag' else bag, reader, typestore, args.labels)
+        exclude = set(s.get('exclude', []))
+        trims = {int(k): float(v) for k, v in (s.get('trim_start_s') or {}).items()}
+        fix = s.get('wrist_fix')
+        fix_eps = set()
+        if fix:
+            for r in fix['episodes']:
+                lo, hi = (r, r) if isinstance(r, int) else map(int, str(r).split('-'))
+                fix_eps |= set(range(lo, hi + 1))
+        for ep in episodes:
+            if ep['episode'] in exclude:
+                continue
+            jobs.append(dict(bag=str(bag), ep=ep, session=bag.parent.name if bag.name == 'bag' else bag.name,
+                             trim_start_s=trims.get(ep['episode'], 0.0),
+                             wrist_fix=fix if ep['episode'] in fix_eps else None))
+    if args.max_episodes:
+        jobs = jobs[:args.max_episodes]
+    return jobs
+
+
+_W = {}
+
+
+def _init_worker(args):
+    import os
+    os.environ.setdefault('OMP_NUM_THREADS', '1')
+    cv2.setNumThreads(1)
+    _W['args'] = args
+    _W['typestore'] = get_typestore(Stores.ROS2_HUMBLE)
+    _W['builder'] = None
+    if args.point_cloud:
+        from tiago_pointcloud import PointCloudBuilder
+        _W['builder'] = PointCloudBuilder(args.point_cloud, num_points=args.num_points, crop=args.crop,
+                                          voxel=args.voxel_mm / 1000,
+                                          table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
+                                          cameras=args.pc_cameras, table_mode=args.table_mode,
+                                          wrist_max_depth=args.wrist_max_depth)
+
+
+def _convert_job(job):
+    args, builder = _W['args'], _W['builder']
+    ep = job['ep']
+    fix = None
+    if job['wrist_fix'] is not None:
+        calib = args.point_cloud or args.calibration
+        if calib is None:
+            raise SystemExit('wrist_fix needs the camera calibration: pass --point-cloud or --calibration')
+        fix = wrist_fix_for(job['wrist_fix'], calib)
+    pad = 1_000_000_000
+    with Reader(Path(job['bag'])) as reader:
+        try:
+            streams = read_streams(reader, _W['typestore'], ep['start_ns'] - pad, ep['end_ns'] + pad,
+                                   depth=builder is not None)
+        except RuntimeError as e:
+            if builder is not None and 'depth' in str(e):
+                raise SystemExit(f'{e}\npoint clouds need the aligned depth topics; record them in the teleop bags')
+            raise
+    preview = (args.preview_ply / f"{job['session']}_episode_{ep['episode']:03d}") \
+        if builder is not None and args.preview_ply else None
+    d, img_dt_ms = convert_episode(ep, streams, args.fps, (args.height, args.width), not args.no_crop, builder,
+                                   preview, trim_start_s=job['trim_start_s'], wrist_fix=fix)
+    stats = dict(builder.table_stats) if builder is not None else {}
+    return d, img_dt_ms, stats
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('bag_dir', type=Path, help='rosbag2 directory (holds metadata.yaml and *.db3)')
+    ap.add_argument('bag_dir', type=Path, nargs='?',
+                    help='rosbag2 directory (holds metadata.yaml and *.db3) or a session directory holding bag/')
     ap.add_argument('out', type=Path, help='output .zarr path')
+    ap.add_argument('--manifest', type=Path,
+                    help='YAML listing several sessions to merge, with per-session exclude / trim_start_s / '
+                         'wrist_fix (see calib/README.md); replaces bag_dir')
+    ap.add_argument('--calibration', type=Path, help='cameras.yaml for wrist_fix when not writing point clouds')
+    ap.add_argument('--workers', type=int, default=1, help='episodes converted in parallel')
     ap.add_argument('--fps', type=float, default=10.0, help='resampling rate in Hz (default 10)')
     ap.add_argument('--height', type=int, default=240)
     ap.add_argument('--width', type=int, default=320)
@@ -323,48 +437,34 @@ def main():
     pc.add_argument('--preview-ply', type=Path, metavar='DIR',
                     help="write each episode's first cloud (dense and sampled) as .ply here")
     args = ap.parse_args()
+    if (args.bag_dir is None) == (args.manifest is None):
+        ap.error('give either bag_dir or --manifest')
 
     if args.out.exists():
         if not args.overwrite:
             raise SystemExit(f'{args.out} exists; pass --overwrite to replace it')
         shutil.rmtree(args.out)
+    if args.point_cloud and args.preview_ply:
+        args.preview_ply.mkdir(parents=True, exist_ok=True)
 
-    typestore = get_typestore(Stores.ROS2_HUMBLE)
-    out_hw = (args.height, args.width)
-    builder = None
-    if args.point_cloud:
-        from tiago_pointcloud import PointCloudBuilder
-        builder = PointCloudBuilder(args.point_cloud, num_points=args.num_points, crop=args.crop,
-                                    voxel=args.voxel_mm / 1000,
-                                    table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
-                                    cameras=args.pc_cameras, table_mode=args.table_mode,
-                                    wrist_max_depth=args.wrist_max_depth)
-        if args.preview_ply:
-            args.preview_ply.mkdir(parents=True, exist_ok=True)
-    with Reader(args.bag_dir) as reader:
-        episodes = load_episodes(args.bag_dir, reader, typestore, args.labels)
-        if args.max_episodes:
-            episodes = episodes[:args.max_episodes]
-        if not episodes:
-            raise SystemExit('no episodes found')
-        print(f'{len(episodes)} episodes; reading streams...')
-        pad = 1_000_000_000
-        try:
-            streams = read_streams(reader, typestore,
-                                   min(e['start_ns'] for e in episodes) - pad,
-                                   max(e['end_ns'] for e in episodes) + pad, depth=builder is not None)
-        except RuntimeError as e:
-            if builder is not None and 'depth' in str(e):
-                raise SystemExit(f'{e}\npoint clouds need the aligned depth topics; record them in the teleop bags')
-            raise
+    jobs = build_jobs(args)
+    if not jobs:
+        raise SystemExit('no episodes found')
+    print(f'{len(jobs)} episodes from {len({j["bag"] for j in jobs})} bag(s)', flush=True)
 
     root = zarr.group(str(args.out))
     data_g, meta_g = root.create_group('data'), root.create_group('meta')
     compressor = Blosc(cname='zstd', clevel=3, shuffle=Blosc.SHUFFLE)
     arrays, ends, total = {}, [], 0
-    for ep in episodes:
-        preview = (args.preview_ply / f"episode_{ep['episode']:03d}") if builder and args.preview_ply else None
-        d, img_dt_ms = convert_episode(ep, streams, args.fps, out_hw, not args.no_crop, builder, preview)
+    if args.workers > 1:
+        import multiprocessing as mp
+        pool = mp.get_context('spawn').Pool(args.workers, _init_worker, (args,))
+        results = pool.imap(_convert_job, jobs)
+    else:
+        _init_worker(args)
+        pool, results = None, map(_convert_job, jobs)
+    for job, (d, img_dt_ms, stats) in zip(jobs, results):
+        ep = job['ep']
         n = len(d['action'])
         for k, v in d.items():
             if k not in arrays:
@@ -374,24 +474,46 @@ def main():
             arrays[k].append(v)
         total += n
         ends.append(total)
-        print(f"  episode {ep['episode']:>3} ({ep.get('label', '')}): {n} steps, "
-              f"{n / args.fps:.1f}s, worst image-to-grid offset {img_dt_ms:.1f}ms")
-        if builder is not None and builder.table_mode == 'per-camera':
-            st = builder.table_stats
-            print(f"      wrist table plane: fell back to the scene plane in "
-                  f"{st['wrist_fallbacks']}/{st['wrist_fits']} frames")
+        notes = []
+        if job['trim_start_s']:
+            notes.append(f"trimmed {job['trim_start_s']:.1f}s")
+        if job['wrist_fix'] is not None:
+            notes.append('wrist fix')
+        if stats and args.table_mode == 'per-camera':
+            notes.append(f"wrist table fallback {stats['wrist_fallbacks']}/{stats['wrist_fits']}")
+        print(f"  {job['session']} episode {ep['episode']:>3} ({ep.get('label', '')}): {n} steps, "
+              f"{n / args.fps:.1f}s, worst image-to-grid offset {img_dt_ms:.1f}ms"
+              + (f" [{', '.join(notes)}]" if notes else ''), flush=True)
+    if pool is not None:
+        pool.close()
+        pool.join()
 
     meta_g.array('episode_ends', np.asarray(ends, dtype=np.int64), compressor=None)
+    first = Path(jobs[0]['bag'])
+    meta_file = (first.parent if first.name == 'bag' else first) / 'session_meta.json'
     root.attrs.update(dict(
-        source_bag=str(args.bag_dir.resolve()), fps=args.fps, image_hw=list(out_hw),
-        crop_to_aspect=not args.no_crop, episodes=[int(e['episode']) for e in episodes],
-        frame=json.load(open(args.bag_dir / 'session_meta.json')).get('root_link', '')
-        if (args.bag_dir / 'session_meta.json').exists() else '',
+        source_bag=sorted({str(Path(j['bag']).resolve()) for j in jobs}) if args.manifest
+        else str(Path(jobs[0]['bag']).resolve()),
+        fps=args.fps, image_hw=[args.height, args.width],
+        crop_to_aspect=not args.no_crop, episodes=[int(j['ep']['episode']) for j in jobs],
+        episode_sources=[dict(session=j['session'], episode=int(j['ep']['episode']),
+                              trim_start_s=j['trim_start_s'],
+                              wrist_fix=j['wrist_fix']) for j in jobs],
+        frame=json.load(open(meta_file)).get('root_link', '') if meta_file.exists() else '',
         state='measured EE pose (/recording/ee_pose): xyz + rot6d (first two rows of R)',
         action=f'desired EE pose ({TOPIC_DESIRED}): xyz + rot6d (first two rows of R)',
     ))
-    if builder is not None:
-        root.attrs['point_cloud'] = dict(builder.config(), calibration=str(args.point_cloud.resolve()))
+    if args.manifest:
+        import yaml
+        root.attrs['manifest'] = yaml.safe_load(open(args.manifest))
+    if args.point_cloud:
+        from tiago_pointcloud import PointCloudBuilder
+        b = PointCloudBuilder(args.point_cloud, num_points=args.num_points, crop=args.crop,
+                              voxel=args.voxel_mm / 1000,
+                              table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
+                              cameras=args.pc_cameras, table_mode=args.table_mode,
+                              wrist_max_depth=args.wrist_max_depth)
+        root.attrs['point_cloud'] = dict(b.config(), calibration=str(args.point_cloud.resolve()))
     print(f'wrote {args.out}: {total} steps, {len(ends)} episodes')
 
 

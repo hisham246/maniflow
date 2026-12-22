@@ -20,6 +20,7 @@ Everything is expressed in `torso_lift_link`, the frame of the recorded EE pose 
 | `scripts/calibrate_cameras.py` | Calibration from a rosbag. |
 | `scripts/validate_calibration.py` | Checks a calibration on a separate rosbag. |
 | `scripts/tiago_pointcloud.py`, `scripts/tiago_bag_to_zarr.py --point-cloud` | Use the calibration to build point clouds. |
+| `LID_FORCE.md`, `scripts/fit_lid_force.py` | Lid-press force model fitted against the force observer (for sessions without force data). |
 
 ## When to recalibrate
 
@@ -185,4 +186,37 @@ On that session, using both (with `--crop 0.45 -0.45 -0.35 1.10 0.55 0.20`) cut 
 ```bash
 python3 scripts/tiago_bag_to_zarr.py <session>/bag data/<task>_pc.zarr --fps 10 --point-cloud calib/cameras.yaml \
   --table-mode per-camera --wrist-max-depth 0.35 --crop 0.45 -0.45 -0.35 1.10 0.55 0.20
+```
+
+### Merging and curating several sessions
+
+`--manifest` replaces the bag argument. It takes a YAML file that lists sessions; paths are relative to the manifest. For each session it can:
+- drop episodes (`exclude`);
+- cut the start of episodes (`trim_start_s`);
+- correct episodes recorded with a knocked wrist camera (`wrist_fix`).
+
+```yaml
+sessions:
+  - path: session_20261217_111327     # session dir (holds bag/) or a bag dir
+    exclude: [24]                      # episode numbers from episodes.jsonl
+    trim_start_s: {2: 2.1}             # seconds dropped from the start
+    wrist_fix:
+      episodes: ['1-23']
+      rotvec_deg: [-0.607, 0.134, -3.010]
+```
+
+`wrist_fix.rotvec_deg` is the rotation, in the camera frame, that maps the knocked camera onto the calibrated one. The converter applies it in two places:
+- **Wrist images:** warped by `K R K^-1`.
+- **Wrist depth:** back-projected with `T_ee_wrist @ R`.
+
+It needs the calibration file, from `--point-cloud` or `--calibration`. The rotation is fitted by aligning the gripper's silhouette in the knocked episodes with the good ones.
+
+`--workers N` converts episodes in parallel. Set `OMP_NUM_THREADS=1` so numpy doesn't oversubscribe the CPU.
+
+The zarr attributes record the source session, episode number, trim and fix of every episode (`episode_sources`), plus the manifest itself.
+
+```bash
+OMP_NUM_THREADS=1 python3 scripts/tiago_bag_to_zarr.py --manifest ~/tiago_data/maniflow_data/latest/manifest.yaml \
+    ~/tiago_data/maniflow_data/latest/maniflow_20261217_curated.zarr --workers 8 \
+    --point-cloud calib/cameras.yaml --table-mode per-camera --wrist-max-depth 0.35 --crop 0.45 -0.45 -0.35 1.10 0.55 0.20
 ```

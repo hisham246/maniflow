@@ -1,0 +1,35 @@
+# TIAGo Pro real-robot demos (see scripts/tiago_bag_to_zarr.py), 2D policy: scene + wrist RGB + proprioception.
+# Use with the stock config:  --config-name=maniflow_image_timm_policy_robotwin  robotwin_task=tiago_lid_image
+# No simulator, so there is no env_runner; the robotwin train workspace runs without one.
+name: tiago_lid_image
+
+image_shape: &image_shape [3, 224, 224] # stored as 240x320, resized by the encoder (same as the robotwin image tasks)
+shape_meta: &shape_meta
+  # acceptable types: rgb, low_dim
+  obs:
+    head_cam:            # scene D435 (zarr key head_camera)
+      shape: *image_shape
+      type: rgb
+      horizon: ${n_obs_steps}
+    wrist_cam:           # wrist D405 (zarr key wrist_camera)
+      shape: *image_shape
+      type: rgb
+      horizon: ${n_obs_steps}
+    agent_pos:
+      shape: [9]         # measured EE pose: xyz + rot6d
+      type: low_dim
+      horizon: ${n_obs_steps}
+  action:
+    shape: [9]           # desired EE pose: xyz + rot6d
+    horizon: ${horizon}
+
+dataset:
+  _target_: maniflow.dataset.tiago_image_dataset.TiagoImageDataset
+  zarr_path: data/tiago_lid.zarr
+  horizon: ${horizon}
+  pad_before: ${eval:'${n_obs_steps}-1'}
+  pad_after: ${eval:'${n_action_steps}-1'}
+  seed: 0
+  val_ratio: 0.02
+  max_train_episodes: null
+  n_obs_steps: ${n_obs_steps}  # load only the image frames the policy sees (memory)

@@ -232,13 +232,16 @@ class PointCloudBuilder:
             return ref
         return plane
 
-    def build(self, wrist=None, scene=None, T_torso_ee=None, seed=0, return_dense=False):
-        """wrist/scene: (raw depth uint16, rgb uint8) or None. Returns (num_points, 6) float32."""
+    def build(self, wrist=None, scene=None, T_torso_ee=None, seed=0, return_dense=False, T_ee_wrist=None):
+        """wrist/scene: (raw depth uint16, rgb uint8) or None. Returns (num_points, 6) float32.
+
+        T_ee_wrist overrides the calibrated wrist extrinsic (e.g. for episodes recorded with the
+        wrist camera knocked out of place)."""
         parts = {}
         if 'scene' in self.cameras and scene is not None:  # scene first: per-camera mode needs its plane
             parts['scene'] = self.camera_points('scene', *scene, self.T_torso_scene)
         if 'wrist' in self.cameras and wrist is not None:
-            parts['wrist'] = self.camera_points('wrist', *wrist, T_torso_ee @ self.X)
+            parts['wrist'] = self.camera_points('wrist', *wrist, T_torso_ee @ (self.X if T_ee_wrist is None else T_ee_wrist))
         if not parts:
             raise ValueError('no camera data')
         if self.crop is not None:
