@@ -216,7 +216,7 @@ It needs the calibration file, from `--point-cloud` or `--calibration`. The rota
 The zarr attributes record the source session, episode number, trim and fix of every episode (`episode_sources`), plus the manifest itself.
 
 ```bash
-OMP_NUM_THREADS=1 python3 scripts/tiago_bag_to_zarr.py --manifest ~/tiago_data/maniflow_data/latest/manifest.yaml \
-    ~/tiago_data/maniflow_data/latest/maniflow_20261217_curated.zarr --workers 8 \
+OMP_NUM_THREADS=1 python3 scripts/tiago_bag_to_zarr.py --manifest ~/tiago_data/maniflow_data/lid_press/manifest.yaml \
+    ~/tiago_data/maniflow_data/lid_press/maniflow_20261217_curated.zarr --workers 8 \
     --point-cloud calib/cameras.yaml --table-mode per-camera --wrist-max-depth 0.35 --crop 0.45 -0.45 -0.35 1.10 0.55 0.20
 ```

@@ -6,7 +6,8 @@
 #   bash scripts/train_tiago.sh <modality> <zarr_path> <tag> [seed] [gpu_id]
 #     modality: pointcloud -> maniflow_pointcloud_policy_robotwin + robotwin_task=tiago_lid_pointcloud
 #               image      -> maniflow_image_timm_policy_robotwin + robotwin_task=tiago_lid_image
-# Examples:
+# Examples (in the maniflow-policy:latest container, with the dataset folder mounted at /data:
+#   docker run ... -v ~/tiago_data/maniflow_data/lid_press:/data -v ~/.r3m:/root/.r3m -v <repo>:/root/maniflow):
 #   bash scripts/train_tiago.sh pointcloud /data/maniflow_20261217_curated.zarr dec17 0 0
 #   bash scripts/train_tiago.sh image      /data/maniflow_20261217_curated.zarr dec17 0 0
 # Extra hydra overrides can follow after the first five arguments, e.g. training.num_epochs=500.

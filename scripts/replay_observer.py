@@ -32,7 +32,7 @@ Needs pinocchio: run on the host after `source /opt/ros/humble/setup.bash`.
 
 Example:
     source /opt/ros/humble/setup.bash
-    python3 scripts/replay_observer.py ~/tiago_data/maniflow_data/latest/session_20261217_124024 \\
+    python3 scripts/replay_observer.py ~/tiago_data/maniflow_data/lid_press/session_20261217_124024 \\
         --urdf tiago_pro.urdf --out /tmp/observer_124024.npz
 """
 
