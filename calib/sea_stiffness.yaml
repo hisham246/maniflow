@@ -1,0 +1,80 @@
+description: 'TIAGo Pro right-arm SEA joint torque: tau = k * (position - absolute_position)
+  + b + h * dir, from /dynamic_joint_states arm_right_N_actuator. dir = tanh(link
+  velocity / 0.01 rad/s) in mode all, approach direction in mode holds. Use only joints
+  with usable: true.'
+mode: all
+lowpass_hz: 3.0
+hysteresis: true
+sessions:
+- /home/aist/tiago_data/sea_calib/sweep
+mass_sessions: []
+rows_used: 3308
+payload_kg: 0.125
+joints:
+  arm_right_1_joint:
+    k_Nm_per_rad: 2035.6070647121417
+    b_Nm: 9.082487584052172
+    h_Nm: -0.8476680126187303
+    cv_rms_Nm: 0.92
+    torque_std_Nm: 3.089
+    k_relative_spread: 0.005
+    deflection_range_mrad: 9.81
+    usable: true
+  arm_right_2_joint:
+    k_Nm_per_rad: 1204.8540060371786
+    b_Nm: -19.972181665211302
+    h_Nm: -0.47133309337302126
+    cv_rms_Nm: 1.271
+    torque_std_Nm: 2.888
+    k_relative_spread: 0.0124
+    deflection_range_mrad: 13.34
+    usable: true
+  arm_right_3_joint:
+    k_Nm_per_rad: 1081.9694636090935
+    b_Nm: 5.6028084906147075
+    h_Nm: -0.27890963031414434
+    cv_rms_Nm: 0.864
+    torque_std_Nm: 1.614
+    k_relative_spread: 0.0232
+    deflection_range_mrad: 8.27
+    usable: true
+  arm_right_4_joint:
+    k_Nm_per_rad: 1309.1026501158199
+    b_Nm: 6.586884861707951
+    h_Nm: -0.6616093768346588
+    cv_rms_Nm: 0.845
+    torque_std_Nm: 1.383
+    k_relative_spread: 0.0279
+    deflection_range_mrad: 6.14
+    usable: true
+  arm_right_5_joint:
+    k_Nm_per_rad: -27.68485365875846
+    b_Nm: -0.30980250129245385
+    h_Nm: 0.0011789300327290043
+    cv_rms_Nm: 0.28
+    torque_std_Nm: 0.274
+    k_relative_spread: 0.1694
+    deflection_range_mrad: 7.02
+    usable: false
+  arm_right_6_joint:
+    k_Nm_per_rad: 321.4948810280913
+    b_Nm: -1.0024808184493912
+    h_Nm: -0.09953614138949023
+    cv_rms_Nm: 0.185
+    torque_std_Nm: 0.291
+    k_relative_spread: 0.0405
+    deflection_range_mrad: 4.8
+    usable: false
+  arm_right_7_joint:
+    k_Nm_per_rad: -6.823518770835514
+    b_Nm: -0.020645135985785303
+    h_Nm: 0.00788010723594932
+    cv_rms_Nm: 0.038
+    torque_std_Nm: 0.038
+    k_relative_spread: 0.1269
+    deflection_range_mrad: 7.86
+    usable: false
+check:
+  free_air_force_median_N: 3.69
+  free_air_force_p90_N: 9.0
+  known_mass: null
