@@ -40,7 +40,7 @@ import yaml
 import zarr
 from rosbags.rosbag2 import Reader
 from rosbags.typesys import Stores, get_typestore
-from scipy.signal import butter, filtfilt, savgol_filter
+from scipy.signal import butter, filtfilt, medfilt, savgol_filter
 
 from fit_sea_stiffness import read_bag
 from replay_observer import OBSERVER_YAML, build_model, load_params
@@ -100,6 +100,47 @@ def segments(mask):
     return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
 
 
+def despike(d, jump_m, persist):
+    """Wrist depth drops out (no reading, or a sudden far value) for single frames or stretches while
+    the box is at the fingers. A real retreat rises gradually. Hold the last accepted value through any
+    upward jump > jump_m, unless the new level persists for `persist` steps."""
+    d = np.nan_to_num(d, nan=10.0).copy()
+    out = d.copy()
+    last = d[0]
+    i = 0
+    while i < len(d):
+        if d[i] - last > jump_m:
+            k = i
+            while k < len(d) and d[k] - last > jump_m:
+                k += 1
+            if k - i < persist:
+                out[i:k] = last
+                i = k
+                continue
+        last = d[i]
+        out[i] = d[i]
+        i += 1
+    return out
+
+
+def label_contacts(depth, F, fps, a):
+    """depth (n,) m and sea_force F (n, 3) at the zarr steps of one episode -> contact mask, zeroed force, segments."""
+    c = medfilt(despike(depth, a.jump_mm / 1000, a.jump_persist), a.depth_median) < a.contact_depth_mm / 1000
+    for s0, s1 in segments(~c):              # fill short gaps between contacts
+        if s0 > 0 and s1 < len(c) and (s1 - s0) / fps < a.merge_s:
+            c[s0:s1] = True
+    for s0, s1 in segments(c):               # drop blips
+        if (s1 - s0) / fps < a.min_contact_s:
+            c[s0:s1] = False
+    nb = max(1, round(a.baseline_s * fps))
+    fc = np.zeros_like(F)
+    segs = segments(c)
+    for s0, s1 in segs:
+        base = F[max(0, s0 - nb):s0].mean(0) if s0 > 0 else F[0]
+        fc[s0:s1] = F[s0:s1] - base
+    return c, fc, segs
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('zarr', type=Path)
@@ -109,14 +150,20 @@ def main():
     ap.add_argument('--roi', type=float, nargs=4, default=[200 / 480, 270 / 480, 290 / 640, 350 / 640],
                     metavar=('Y0', 'Y1', 'X0', 'X1'), help='depth patch above the fingertips, image fractions')
     ap.add_argument('--baseline-s', type=float, default=0.3)
-    ap.add_argument('--merge-s', type=float, default=0.3, help='contacts closer than this are merged')
+    ap.add_argument('--depth-median', type=int, default=5, help='median filter on the depth, in steps (odd)')
+    ap.add_argument('--jump-mm', type=float, default=40.0, help='upward depth jumps above this are dropouts...')
+    ap.add_argument('--jump-persist', type=int, default=8, help='...unless the new level lasts this many steps')
+    ap.add_argument('--relabel-only', action='store_true',
+                    help='recompute contact and sea_force_contact from the stored sea_force and wrist_front_depth '
+                         '(seconds; no bag reading)')
+    ap.add_argument('--merge-s', type=float, default=0.5, help='contacts closer than this are merged')
     ap.add_argument('--min-contact-s', type=float, default=0.2, help='shorter contacts are dropped')
     ap.add_argument('--overwrite', action='store_true')
     a = ap.parse_args()
 
     root = zarr.open(str(a.zarr), 'r+')
     keys = ('sea_force', 'wrist_front_depth', 'contact', 'sea_force_contact')
-    if any(k in root['data'] for k in keys) and not a.overwrite:
+    if any(k in root['data'] for k in keys) and not (a.overwrite or a.relabel_only):
         raise SystemExit('SEA/contact arrays exist; pass --overwrite to replace them')
     srcs = root.attrs['episode_sources']
     if isinstance(srcs, str):
@@ -140,7 +187,15 @@ def main():
     FC = np.zeros((N, 3), np.float32)
     model = None
     n_contacts = []
-    for sess in dict.fromkeys(s['session'] for s in srcs):
+    if a.relabel_only:
+        F[:] = root['data/sea_force'][:]
+        D[:] = root['data/wrist_front_depth'][:]
+        for i, s in enumerate(srcs):
+            sl = slice(starts[i], ends[i])
+            c, fc, segs = label_contacts(D[sl], F[sl], fps, a)
+            C[sl], FC[sl] = c, fc
+            n_contacts.append((s['session'], s['episode'], len(segs)))
+    for sess in ([] if a.relabel_only else dict.fromkeys(s['session'] for s in srcs)):
         bag = sroot / sess / 'bag'
         with Reader(bag) as reader:
             eps = {e['episode']: e for e in load_episodes(bag.parent, reader, ts, None)}
@@ -167,23 +222,10 @@ def main():
             j = np.clip(np.searchsorted(td, tq), 1, len(td) - 1)
             j = np.where(np.abs(td[j - 1] - tq) < np.abs(td[j] - tq), j - 1, j)
             D[sl] = dd[j]
-            c = dd[j] < a.contact_depth_mm / 1000
-            for s0, s1 in segments(~c):              # fill short gaps between contacts
-                if s0 > 0 and s1 < len(c) and (s1 - s0) / fps < a.merge_s:
-                    c[s0:s1] = True
-            for s0, s1 in segments(c):               # drop blips
-                if (s1 - s0) / fps < a.min_contact_s:
-                    c[s0:s1] = False
-            fc = np.zeros((len(tq), 3))
-            segs = segments(c)
-            for s0, s1 in segs:
-                t_on = tq[s0]
-                bm = (t >= t_on - a.baseline_s * 1e9) & (t < t_on)
-                base = Fe[bm].mean(0)
-                fc[s0:s1] = F[sl][s0:s1] - base
+            c, fc, segs = label_contacts(D[sl], F[sl], fps, a)
             C[sl] = c
             FC[sl] = fc
-            n_contacts.append(len(segs))
+            n_contacts.append((sess, s['episode'], len(segs)))
             print(f'  {sess} ep {s["episode"]:>3}: {len(segs)} contact(s), '
                   f'{c.mean() * 100:4.0f}% of steps; contact |F| median '
                   f'{np.median(np.linalg.norm(fc[c], axis=1)) if c.any() else 0:5.1f} N, p90 '
@@ -192,6 +234,9 @@ def main():
         if max(errs) > 1e-3:
             raise SystemExit('step alignment is off; nothing written')
 
+    none = [(se, e) for se, e, n in n_contacts if n == 0]
+    if none:
+        print(f'warning: {len(none)} episode(s) with no contact detected: {none}')
     if not np.isfinite(F).all() or not np.isfinite(D).all():
         raise SystemExit('some steps got no SEA force or wrist depth')
     comp = root['data/joint_pos'].compressor
@@ -204,9 +249,9 @@ def main():
         calib=str(a.calib), added=datetime.datetime.now().isoformat(timespec='seconds'))
     attrs['contact_labels'] = dict(
         source='wrist D405 median depth above the fingertips (data/wrist_front_depth)',
-        roi_fractions_y0y1x0x1=a.roi, contact_depth_m=a.contact_depth_mm / 1000, merge_s=a.merge_s,
+        roi_fractions_y0y1x0x1=a.roi, contact_depth_m=a.contact_depth_mm / 1000, depth_median_steps=a.depth_median, jump_m=a.jump_mm / 1000, jump_persist=a.jump_persist, merge_s=a.merge_s,
         min_contact_s=a.min_contact_s, baseline_s=a.baseline_s,
-        note='sea_force_contact = sea_force minus its mean over baseline_s before each contact onset; 0 outside contact')
+        note='sea_force_contact = sea_force minus its mean over the baseline_s of steps before each contact onset; 0 outside contact')
     root.attrs.put(attrs)
     fc = FC[C.astype(bool)]
     print(f'wrote {", ".join(keys)}: {C.mean() * 100:.0f}% of steps in contact; contact force per axis '
