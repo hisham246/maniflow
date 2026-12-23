@@ -4,8 +4,11 @@
 #
 # Usage:
 #   bash scripts/train_tiago.sh <modality> <zarr_path> <tag> [seed] [gpu_id]
-#     modality: pointcloud -> maniflow_pointcloud_policy_robotwin + robotwin_task=tiago_lid_pointcloud
-#               image      -> maniflow_image_timm_policy_robotwin + robotwin_task=tiago_lid_image
+#     modality: pointcloud -> maniflow_pointcloud_policy_robotwin + robotwin_task=tiago_${TASK}_pointcloud
+#               image      -> maniflow_image_timm_policy_robotwin + robotwin_task=tiago_${TASK}_image
+#     TASK (env): lid (default) or pivot
+# Console output is also written to <run_dir>/train_console.log; per-epoch metrics go to
+# <run_dir>/logs.json.txt (one JSON line per epoch) and to wandb (offline runs: <run_dir>/wandb).
 # Examples (in the maniflow-policy:latest container, with the dataset folder mounted at /data:
 #   docker run ... -v ~/tiago_data/maniflow_data/lid_press:/data -v ~/.r3m:/root/.r3m -v <repo>:/root/maniflow):
 #   bash scripts/train_tiago.sh pointcloud /data/maniflow_20261217_curated.zarr dec17 0 0
@@ -21,11 +24,12 @@ gpu_id=${5:-0}
 shift 5 2>/dev/null || shift $#
 
 DEBUG=${DEBUG:-False}
+TASK=${TASK:-lid}
 save_ckpt=True
 
 case "$modality" in
-    pointcloud) config_name=maniflow_pointcloud_policy_robotwin; task_name=tiago_lid_pointcloud ;;
-    image)      config_name=maniflow_image_timm_policy_robotwin; task_name=tiago_lid_image ;;
+    pointcloud) config_name=maniflow_pointcloud_policy_robotwin; task_name=tiago_${TASK}_pointcloud ;;
+    image)      config_name=maniflow_image_timm_policy_robotwin; task_name=tiago_${TASK}_image ;;
     *) echo "Usage: $0 <pointcloud|image> <zarr_path> <tag> [seed] [gpu_id] [hydra overrides...]"; exit 1 ;;
 esac
 if [[ -z "$zarr_path" || -z "$tag" ]]; then
@@ -50,6 +54,7 @@ echo -e "\033[33mConfig: ${config_name}  Task: ${task_name}\033[0m"
 echo -e "\033[33mData: ${zarr_path}\033[0m"
 echo -e "\033[33mRun dir: ${run_dir}  GPU: ${gpu_id}  wandb: ${wandb_mode}\033[0m"
 
+mkdir -p "${run_dir}"
 cd "${base_path}/maniflow/workspace"
 "${MANIFLOW_PYTHON:-python}" train_maniflow_robotwin_workspace.py \
     --config-name=${config_name}.yaml \
@@ -62,4 +67,5 @@ cd "${base_path}/maniflow/workspace"
     exp_name=${exp_name} \
     logging.mode=${wandb_mode} \
     checkpoint.save_ckpt=${save_ckpt} \
-    "$@"
+    "$@" 2>&1 | tee -a "${run_dir}/train_console.log"
+exit ${PIPESTATUS[0]}

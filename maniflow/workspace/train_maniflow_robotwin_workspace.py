@@ -29,6 +29,7 @@ import pathlib
 from torch.utils.data import DataLoader
 import copy
 import random
+import json
 import wandb
 import tqdm
 import numpy as np
@@ -382,7 +383,10 @@ class TrainManiFlowRoboTwinWorkspace:
                     topk_ckpt_path = None
 
                 if topk_ckpt_path is not None:
-                    self.save_checkpoint(path=topk_ckpt_path)
+                    # checkpoint.topk_exclude_keys (e.g. [optimizer]) makes the kept checkpoints smaller;
+                    # latest.ckpt stays complete for resuming
+                    self.save_checkpoint(path=topk_ckpt_path,
+                                         exclude_keys=tuple(cfg.checkpoint.get('topk_exclude_keys', None) or ()))
                 
 
             # ========= eval end for this epoch ==========
@@ -392,6 +396,11 @@ class TrainManiFlowRoboTwinWorkspace:
             # log of last step is combined with validation and rollout
             if WANDB:
                 wandb_run.log(step_log, step=self.global_step)
+            # plain-text copy of the per-epoch metrics (one JSON object per line), readable without wandb
+            with open(log_path, 'a') as f:
+                f.write(json.dumps({k: (float(v) if isinstance(v, (int, float, np.floating, np.integer)) or
+                                        (torch.is_tensor(v) and v.numel() == 1) else str(v))
+                                    for k, v in step_log.items()}) + '\n')
             self.global_step += 1
             self.epoch += 1
             del step_log
