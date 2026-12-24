@@ -54,7 +54,7 @@ Put the D435 and the torso where they will be during data collection. Lay the bo
 ros2 topic hz /wrist/color/image_rect_raw/compressed   # both cameras must be publishing
 ros2 topic hz /scene/color/image_raw/compressed
 
-ros2 bag record -s sqlite3 -o /home/aist/<calib_bag> /joint_states /tf /tf_static \
+ros2 bag record -s sqlite3 -o ~/<calib_bag> /joint_states /tf /tf_static \
   /wrist/color/image_rect_raw/compressed /wrist/color/camera_info \
   /wrist/aligned_depth_to_color/image_raw/compressedDepth /wrist/aligned_depth_to_color/camera_info \
   /scene/color/image_raw/compressed /scene/color/camera_info \
