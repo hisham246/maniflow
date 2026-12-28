@@ -1,0 +1,40 @@
+# @package _global_
+# ManiFlow-CaMI V2 on the 2D policy (maniflow/model/cami.py): add `+cami=v2` to a tiago image training.
+# Values are those of Force2Act's configs/maniflow/maniflow_cami.yaml. The policy, its optimizer settings and the
+# schedule are the baseline's.
+cami:
+  precision: fp32             # encoder + DiT; fp32 as the baseline runs, bf16 = autocast (heads and losses stay fp32)
+  encoder_chunk: 32           # images per recomputed encoder chunk (memory); 0 = keep all activations
+  head_grad_clip: 1.0         # per CaMI head
+  cond_diag_every: 50         # log cami_swap_rgb / cami_swap_proprio every N batches; 0 = off
+  lcp:                        # physics branch (C-CaNCE, bounded)
+    num_frames: 6             # K frames in one encoder pass; the policy uses the first n_obs_steps
+    loss_weight: 0.01         # w_nce
+    beta: 0.1
+    w_mag: 1.0
+    w_viol: 0.1
+    phi_max: 1.0
+    force_scale: 10.0         # N; contact medians: lid 13, pivot 6, wipe 8
+    force_clip: 10.0          # after scaling
+    gap_hidden_dims: [256, 256]
+    impulse_hidden_dims: [128]
+  action:                     # action branch
+    executed_steps: 8         # a_t .. a_{t+7}, what the robot runs before re-planning (replan_every_steps)
+    loss_weight_sym: 0.01
+    temperature: 0.07
+    neg_weight_tau: 1.0
+    contrastive_dim: 128
+    state_proj_hidden_dims: [128]
+    snippet_hidden_dim: 256
+    snippet_num_layers: 1
+    key_proj_hidden_dims: [128]
+    key_drop_actions: false   # V3 options, off in V2
+    cond_query: false
+    neg_action_kernel: 0.0
+    action_distance: relative
+    hard_k: 10
+
+robotwin_task:
+  dataset:
+    _target_: maniflow.dataset.tiago_force_image_dataset.TiagoForceImageDataset
+    n_obs_steps: ${cami.lcp.num_frames}   # image frames loaded per sample

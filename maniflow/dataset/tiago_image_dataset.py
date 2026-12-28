@@ -40,8 +40,7 @@ class TiagoImageDataset(RoboTwinImageDataset):
         self.n_obs_steps = n_obs_steps
         self.key_first_k = {z: n_obs_steps for z in self.cameras.values()} if n_obs_steps else dict()
 
-        buffer_keys = list(self.cameras.values()) + ['state', 'action']
-        self.replay_buffer = ReplayBuffer.copy_from_path(zarr_path, keys=buffer_keys)
+        self.replay_buffer = self._load_buffer(zarr_path)
 
         val_mask = get_val_mask(
             n_episodes=self.replay_buffer.n_episodes,
@@ -68,6 +67,9 @@ class TiagoImageDataset(RoboTwinImageDataset):
         self.zarr_path = zarr_path
         self.train_episodes_num = np.sum(train_mask)
         self.val_episodes_num = np.sum(val_mask)
+
+    def _load_buffer(self, zarr_path):
+        return ReplayBuffer.copy_from_path(zarr_path, keys=list(self.cameras.values()) + ['state', 'action'])
 
     def get_validation_dataset(self):
         val_set = super().get_validation_dataset()

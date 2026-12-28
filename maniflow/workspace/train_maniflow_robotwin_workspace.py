@@ -50,6 +50,7 @@ from maniflow.common.checkpoint_util import TopKCheckpointManager
 from maniflow.common.pytorch_util import dict_apply, optimizer_to
 from maniflow.model.diffusion.ema_model import EMAModel
 from maniflow.model.common.lr_scheduler import get_scheduler
+from maniflow.model.cami import ManiFlowCaMI
 
 OmegaConf.register_new_resolver("eval", eval, replace=True)
 
@@ -79,9 +80,15 @@ class TrainManiFlowRoboTwinWorkspace:
                 self.ema_model = hydra.utils.instantiate(cfg.policy)
 
 
+        # CaMI objectives (config group cami, training only): heads outside the policy, None for the baseline
+        params = list(self.model.parameters())
+        if cfg.get('cami', None) is not None:
+            self.cami = ManiFlowCaMI(cfg.cami, self.model)
+            params += list(self.cami.parameters())
+
         # configure training state
         self.optimizer = hydra.utils.instantiate(
-            cfg.optimizer, params=self.model.parameters())
+            cfg.optimizer, params=params)
         # self.optimizer = self.model.get_optimizer(**cfg.optimizer)
 
         # configure training state
@@ -117,6 +124,12 @@ class TrainManiFlowRoboTwinWorkspace:
             if lastest_ckpt_path.is_file():
                 print(f"Resuming from checkpoint {lastest_ckpt_path}")
                 self.load_checkpoint(path=lastest_ckpt_path)
+                # the checkpoint was written at the end of its epoch, before these were advanced
+                self.epoch += 1
+                self.global_step += 1
+        # optimizer steps already taken (0 for a new run)
+        accumulate = cfg.training.gradient_accumulate_every
+        optimizer_steps = (self.global_step + accumulate - 1) // accumulate
 
         # configure dataset
         dataset: BaseDataset
@@ -151,7 +164,7 @@ class TrainManiFlowRoboTwinWorkspace:
                     // cfg.training.gradient_accumulate_every,
             # pytorch assumes stepping LRScheduler every epoch
             # however huggingface diffusers steps it every batch
-            last_epoch=self.global_step-1
+            last_epoch=optimizer_steps-1
         )
 
         # configure ema
@@ -160,6 +173,7 @@ class TrainManiFlowRoboTwinWorkspace:
             ema = hydra.utils.instantiate(
                 cfg.ema,
                 model=self.ema_model)
+            ema.optimization_step = optimizer_steps
             
         # configure env runner
         # env_runner: BaseRunner
@@ -200,13 +214,19 @@ class TrainManiFlowRoboTwinWorkspace:
         if self.ema_model is not None:
             self.ema_model.to(device)
         optimizer_to(self.optimizer, device)
+        cami = getattr(self, 'cami', None)
+        if cami is not None:
+            cami.to(device)
+            compute_loss = lambda batch: cami.compute_loss(self.model, batch, self.ema_model)
+        else:
+            compute_loss = lambda batch: self.model.compute_loss(batch, self.ema_model)
 
         # save batch for sampling
         train_sampling_batch = None
         
         # training loop
         log_path = os.path.join(self.output_dir, 'logs.json.txt')
-        for local_epoch_idx in range(cfg.training.num_epochs):
+        for local_epoch_idx in range(self.epoch, cfg.training.num_epochs):  # a resumed run does the remaining epochs
             step_log = dict()
             # ========= train for this epoch ==========
             train_losses = list()
@@ -218,12 +238,16 @@ class TrainManiFlowRoboTwinWorkspace:
                     batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
                     if train_sampling_batch is None:
                         train_sampling_batch = batch
+                        if cami is not None:  # only what predict_action needs
+                            train_sampling_batch = {'action': batch['action'], 'obs': {
+                                k: v[:, :cfg.n_obs_steps].float() / (255 if v.dtype == torch.uint8 else 1)
+                                for k, v in batch['obs'].items()}}
                 
                     # compute loss
                     t1_1 = time.time()
                     
                     # Forward pass
-                    raw_loss, loss_dict = self.model.compute_loss(batch, self.ema_model)
+                    raw_loss, loss_dict = compute_loss(batch)
                    
                     
                     loss = raw_loss / cfg.training.gradient_accumulate_every
@@ -234,6 +258,8 @@ class TrainManiFlowRoboTwinWorkspace:
                     # step optimizer
                     optimizer_stepped = self.global_step % cfg.training.gradient_accumulate_every == 0
                     if optimizer_stepped:
+                        if cami is not None:
+                            cami.clip_grad()
                         self.optimizer.step()
                         self.optimizer.zero_grad()
                         lr_scheduler.step()
@@ -319,7 +345,9 @@ class TrainManiFlowRoboTwinWorkspace:
                             batch = dict_apply(batch, lambda x: x.to(device, non_blocking=True))
 
                             # Forward pass
-                            loss, loss_dict = self.model.compute_loss(batch, self.ema_model)
+                            loss, loss_dict = compute_loss(batch)
+                            if cami is not None:  # keep val_loss comparable with the baseline
+                                loss = torch.tensor(loss_dict['bc_loss'])
                             val_losses.append(loss)
                             print(f'epoch {self.epoch}, eval loss: ', float(loss.cpu()))
                             if (cfg.training.max_val_steps is not None) \

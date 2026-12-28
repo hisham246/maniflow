@@ -1,0 +1,11 @@
+# @package _global_
+# ManiFlow-CaMI V3, camiC: camiF + action-conditioned query + action-matched negatives.
+defaults:
+  - v3_camiF
+  - _self_
+
+cami:
+  action:
+    cond_query: true          # query = [obs token, emb(executed action chunk)]
+    neg_action_kernel: 1.0    # tau_a = 1.0 * median distance between action chunks
+    action_distance: relative # compare motions (chunk minus the current EE pose), not places

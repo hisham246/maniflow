@@ -1,0 +1,9 @@
+# @package _global_
+# ManiFlow-CaMI V3, camiF: V2 with a force-only action key.
+defaults:
+  - v2
+  - _self_
+
+cami:
+  action:
+    key_drop_actions: true    # the key sees only the future [|f|, contact], never the actions
