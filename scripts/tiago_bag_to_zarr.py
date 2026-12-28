@@ -368,7 +368,8 @@ def _init_worker(args):
                                           voxel=args.voxel_mm / 1000,
                                           table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
                                           cameras=args.pc_cameras, table_mode=args.table_mode,
-                                          wrist_max_depth=args.wrist_max_depth)
+                                          wrist_max_depth=args.wrist_max_depth, table_z=args.table_z,
+                                          table_z_window=args.table_z_window_mm / 1000)
 
 
 def _convert_job(job):
@@ -430,6 +431,12 @@ def main():
                     help='fused (default): one table plane for both cameras, fitted per episode; '
                          'per-camera: a plane per camera, the wrist one refitted every frame '
                          '(use when wrist table points survive the margin)')
+    pc.add_argument('--table-z', type=float, metavar='M',
+                    help='known table height in torso_lift_link (m), e.g. the calibration board z; the table '
+                         'fit then only uses points within --table-z-window-mm of it, so a raised flat surface '
+                         '(the top of a box) is not taken for the table')
+    pc.add_argument('--table-z-window-mm', type=float, default=50.0,
+                    help='half-height of the band around --table-z used for the table fit (default: %(default)s)')
     pc.add_argument('--wrist-max-depth', type=float, metavar='M',
                     help='ignore wrist (D405) depth beyond this many metres (default: 0.5); '
                          'its depth of the table grows 15-20 mm too high at 0.4-0.5 m')
@@ -512,7 +519,8 @@ def main():
                               voxel=args.voxel_mm / 1000,
                               table_margin=None if args.table_margin_mm < 0 else args.table_margin_mm / 1000,
                               cameras=args.pc_cameras, table_mode=args.table_mode,
-                              wrist_max_depth=args.wrist_max_depth)
+                              wrist_max_depth=args.wrist_max_depth, table_z=args.table_z,
+                              table_z_window=args.table_z_window_mm / 1000)
         root.attrs['point_cloud'] = dict(b.config(), calibration=str(args.point_cloud.resolve()))
     print(f'wrote {args.out}: {total} steps, {len(ends)} episodes')
 

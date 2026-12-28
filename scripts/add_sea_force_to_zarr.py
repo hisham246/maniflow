@@ -123,9 +123,13 @@ def despike(d, jump_m, persist):
     return out
 
 
-def label_contacts(depth, F, fps, a):
-    """depth (n,) m and sea_force F (n, 3) at the zarr steps of one episode -> contact mask, zeroed force, segments."""
-    c = medfilt(despike(depth, a.jump_mm / 1000, a.jump_persist), a.depth_median) < a.contact_depth_mm / 1000
+def label_contacts(depth, F, fps, a, ee_z=None):
+    """depth (n,) m and sea_force F (n, 3) at the zarr steps of one episode -> contact mask, zeroed force, segments.
+    With --contact-from ee-height, contact is instead ee_z (n,) below --ee-z-max (tool pressed on a surface)."""
+    if a.contact_from == 'ee-height':
+        c = medfilt(ee_z, a.depth_median) < a.ee_z_max
+    else:
+        c = medfilt(despike(depth, a.jump_mm / 1000, a.jump_persist), a.depth_median) < a.contact_depth_mm / 1000
     for s0, s1 in segments(~c):              # fill short gaps between contacts
         if s0 > 0 and s1 < len(c) and (s1 - s0) / fps < a.merge_s:
             c[s0:s1] = True
@@ -146,6 +150,10 @@ def main():
     ap.add_argument('zarr', type=Path)
     ap.add_argument('--sessions-root', type=Path, help="folder holding the session_* folders (default: the zarr's)")
     ap.add_argument('--calib', type=Path, default=CALIB)
+    ap.add_argument('--contact-from', choices=['wrist-depth', 'ee-height'], default='wrist-depth',
+                    help='wrist-depth (default, box pivot): wrist D405 depth just above the fingertips; '
+                         'ee-height (board wipe): EE z in torso_lift_link below --ee-z-max')
+    ap.add_argument('--ee-z-max', type=float, metavar='M', help='contact threshold on EE z for --contact-from ee-height')
     ap.add_argument('--contact-depth-mm', type=float, default=185.0)
     ap.add_argument('--roi', type=float, nargs=4, default=[200 / 480, 270 / 480, 290 / 640, 350 / 640],
                     metavar=('Y0', 'Y1', 'X0', 'X1'), help='depth patch above the fingertips, image fractions')
@@ -160,6 +168,8 @@ def main():
     ap.add_argument('--min-contact-s', type=float, default=0.2, help='shorter contacts are dropped')
     ap.add_argument('--overwrite', action='store_true')
     a = ap.parse_args()
+    if a.contact_from == 'ee-height' and a.ee_z_max is None:
+        ap.error('--contact-from ee-height needs --ee-z-max')
 
     root = zarr.open(str(a.zarr), 'r+')
     keys = ('sea_force', 'wrist_front_depth', 'contact', 'sea_force_contact')
@@ -172,6 +182,7 @@ def main():
     starts = np.r_[0, ends[:-1]]
     ts_rel = root['data/timestamp'][:]
     jpos = root['data/joint_pos'][:]
+    eez = root['data/ee_pose'][:, 2]
     fps = float(root.attrs['fps'])
     cal = yaml.safe_load(open(a.calib))
     sroot = a.sessions_root or a.zarr.parent
@@ -192,7 +203,7 @@ def main():
         D[:] = root['data/wrist_front_depth'][:]
         for i, s in enumerate(srcs):
             sl = slice(starts[i], ends[i])
-            c, fc, segs = label_contacts(D[sl], F[sl], fps, a)
+            c, fc, segs = label_contacts(D[sl], F[sl], fps, a, eez[sl])
             C[sl], FC[sl] = c, fc
             n_contacts.append((s['session'], s['episode'], len(segs)))
     for sess in ([] if a.relabel_only else dict.fromkeys(s['session'] for s in srcs)):
@@ -222,7 +233,7 @@ def main():
             j = np.clip(np.searchsorted(td, tq), 1, len(td) - 1)
             j = np.where(np.abs(td[j - 1] - tq) < np.abs(td[j] - tq), j - 1, j)
             D[sl] = dd[j]
-            c, fc, segs = label_contacts(D[sl], F[sl], fps, a)
+            c, fc, segs = label_contacts(D[sl], F[sl], fps, a, eez[sl])
             C[sl] = c
             FC[sl] = fc
             n_contacts.append((sess, s['episode'], len(segs)))
@@ -248,7 +259,9 @@ def main():
              'deflection (joints 1-4) and inverse dynamics; not zeroed (posture-dependent offsets up to ~10-25 N)',
         calib=str(a.calib), added=datetime.datetime.now().isoformat(timespec='seconds'))
     attrs['contact_labels'] = dict(
-        source='wrist D405 median depth above the fingertips (data/wrist_front_depth)',
+        source=('EE z (data/ee_pose, torso_lift_link) below ee_z_max' if a.contact_from == 'ee-height'
+                else 'wrist D405 median depth above the fingertips (data/wrist_front_depth)'),
+        ee_z_max=a.ee_z_max if a.contact_from == 'ee-height' else None,
         roi_fractions_y0y1x0x1=a.roi, contact_depth_m=a.contact_depth_mm / 1000, depth_median_steps=a.depth_median, jump_m=a.jump_mm / 1000, jump_persist=a.jump_persist, merge_s=a.merge_s,
         min_contact_s=a.min_contact_s, baseline_s=a.baseline_s,
         note='sea_force_contact = sea_force minus its mean over the baseline_s of steps before each contact onset; 0 outside contact')

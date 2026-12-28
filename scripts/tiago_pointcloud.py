@@ -142,7 +142,13 @@ def fit_table_plane(xyz, max_tilt_deg=10.0, tol=0.005, iters=300, seed=0):
 
 class PointCloudBuilder:
     def __init__(self, calib_path, num_points=1024, crop=None, voxel=0.005, table_margin=0.01,
-                 cameras=('wrist', 'scene'), depth_unit_m=0.001, table_mode='fused', wrist_max_depth=None):
+                 cameras=('wrist', 'scene'), depth_unit_m=0.001, table_mode='fused', wrist_max_depth=None,
+                 table_z=None, table_z_window=0.05):
+        # table_z: known table height (m, torso_lift_link). The table fit then only uses points within
+        # table_z_window of it, so a large raised surface (e.g. the top of a box) cannot be taken for
+        # the table; if no plane is found there, the horizontal plane z = table_z is used.
+        self.table_z = None if table_z is None else float(table_z)
+        self.table_z_window = float(table_z_window)
         if table_mode not in ('fused', 'per-camera'):
             raise ValueError(f'table_mode must be fused or per-camera, not {table_mode!r}')
         self.table_mode = table_mode
@@ -171,7 +177,8 @@ class PointCloudBuilder:
 
     def config(self):
         return dict(num_points=self.num_points, voxel_m=self.voxel, table_margin_m=self.table_margin,
-                    table_mode=self.table_mode,
+                    table_mode=self.table_mode, table_z_m=self.table_z,
+                    table_z_window_m=self.table_z_window if self.table_z is not None else None,
                     crop=None if self.crop is None else [list(map(float, self.crop[0])), list(map(float, self.crop[1]))],
                     cameras=list(self.cameras), depth_scale={k: self.cal.get('depth_scale', {}).get(k, 1.0)
                                                              for k in ('wrist', 'scene')},
@@ -194,9 +201,17 @@ class PointCloudBuilder:
             rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)
         return xyz, rgb[valid].astype(np.float64) / 255.0
 
+    def _fit_table(self, xyz, seed=0):
+        """fit_table_plane, restricted to points near table_z when it is set."""
+        if self.table_z is None:
+            return fit_table_plane(xyz, seed=seed)
+        near = xyz[np.abs(xyz[:, 2] - self.table_z) < self.table_z_window]
+        plane = fit_table_plane(near, seed=seed) if len(near) >= 100 else None
+        return plane if plane is not None else (np.array([0.0, 0.0, 1.0]), self.table_z)
+
     def set_table(self, xyz):
         """Fit the table plane from a (cropped) cloud, e.g. the scene camera's first frame."""
-        self.table = fit_table_plane(xyz)
+        self.table = self._fit_table(xyz)
         return self.table
 
     def reset_table(self):
@@ -214,11 +229,11 @@ class PointCloudBuilder:
         """per-camera mode: the plane used to remove this camera's table points."""
         if name != 'wrist':
             if name not in self.table_cam:
-                self.table_cam[name] = fit_table_plane(self._subsample(xyz, 50000, seed))
+                self.table_cam[name] = self._fit_table(self._subsample(xyz, 50000, seed), seed)
             return self.table_cam[name]
         ref = self.table_cam.get('scene')
         self.table_stats['wrist_fits'] += 1
-        plane = fit_table_plane(self._subsample(xyz, 30000, seed), seed=seed)
+        plane = self._fit_table(self._subsample(xyz, 30000, seed), seed)
         if plane is None or ref is None:
             if plane is None:
                 self.table_stats['wrist_fallbacks'] += 1

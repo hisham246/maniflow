@@ -6,7 +6,7 @@
 #   bash scripts/train_tiago.sh <modality> <zarr_path> <tag> [seed] [gpu_id]
 #     modality: pointcloud -> maniflow_pointcloud_policy_robotwin + robotwin_task=tiago_${TASK}_pointcloud
 #               image      -> maniflow_image_timm_policy_robotwin + robotwin_task=tiago_${TASK}_image
-#     TASK (env): lid (default) or pivot
+#     TASK (env): lid (default), pivot or wipe
 # Console output is also written to <run_dir>/train_console.log; per-epoch metrics go to
 # <run_dir>/logs.json.txt (one JSON line per epoch) and to wandb (offline runs: <run_dir>/wandb).
 # Examples (in the maniflow-policy:latest container, with the dataset folder mounted at /data:
